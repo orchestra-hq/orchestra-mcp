@@ -1,5 +1,4 @@
 import base64
-import json
 import os
 import re
 from datetime import datetime, timedelta
@@ -33,8 +32,11 @@ def _server(handler=None, ui_base_url="https://stage.getorchestra.io"):
     return server
 
 
+DOWNLOAD_TOOLS = ("download_task_run_log", "download_task_run_artifact")
+
+
 def _download_result(result) -> dict:
-    return json.loads(result.content[0].text)
+    return result.structured_content
 
 
 async def test_lineage_url_uses_ui_base():
@@ -71,15 +73,45 @@ async def test_download_log_base64_encodes_with_range():
     assert range_header == "bytes=-10"
 
 
-async def test_download_result_is_not_duplicated_as_structured_content():
-    async with Client(_server(lambda request: httpx.Response(200, content=b"data"))) as client:
+async def test_download_tools_advertise_an_object_output_schema():
+    async with Client(_server()) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+
+    for name in DOWNLOAD_TOOLS:
+        schema = tools[name].outputSchema
+        assert schema["type"] == "object", name
+        assert set(schema["properties"]) == {
+            "filename",
+            "content",
+            "encoding",
+            "size_bytes",
+            "content_range",
+        }
+        assert set(schema["required"]) == {"filename", "content", "encoding", "size_bytes"}
+
+
+@pytest.mark.parametrize("tool_name", DOWNLOAD_TOOLS)
+async def test_download_payload_is_structured_and_not_repeated_as_text(tool_name):
+    payload = b"x" * 1024
+    async with Client(_server(lambda request: httpx.Response(200, content=payload))) as client:
         result = await client.call_tool(
-            "download_task_run_log",
-            {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "run.log"},
+            tool_name, {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "out.bin"}
         )
 
-    assert result.structured_content is None
-    assert len(result.content) == 1
+    encoded = base64.b64encode(payload).decode()
+    assert result.structured_content == {
+        "filename": "out.bin",
+        "content": encoded,
+        "encoding": "base64",
+        "size_bytes": len(payload),
+        "content_range": None,
+    }
+    assert result.data.content == encoded
+    [block] = result.content
+    assert "out.bin" in block.text
+    assert str(len(payload)) in block.text
+    assert encoded not in block.text
+    assert len(block.text) < 200
 
 
 async def test_download_artifact_hits_artifacts_path():
