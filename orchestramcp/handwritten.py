@@ -22,11 +22,7 @@ HANDWRITTEN_OPERATION_IDS = (
     "validate_pipeline",
 )
 
-# Cap on raw file bytes returned per call. Base64 inflates content by ~33% and the
-# Lambda response payload is hard-limited to ~6MB, so 3MiB raw (~4MiB encoded)
-# leaves headroom for the JSON-RPC and API Gateway wrapping. The payload travels
-# once, as structuredContent; the text content block is a one-line note, so the
-# encoded file is never duplicated in the response.
+# 3MiB raw is ~4MiB base64, sent once as structuredContent, under the ~6MB Lambda limit.
 MAX_DOWNLOAD_BYTES = 3 * 1024 * 1024
 
 _RANGE_EXAMPLE = f"bytes=0-{MAX_DOWNLOAD_BYTES - 1}"
@@ -40,18 +36,12 @@ _DOWNLOAD_DESCRIPTION = (
 
 
 class DownloadResult(BaseModel):
-    """A downloaded task run file, or one byte range of it."""
-
-    filename: str = Field(description="Name of the downloaded file.")
-    content: str = Field(description="File content, base64-encoded.")
-    encoding: Literal["base64"] = Field(description="Encoding of content; always base64.")
-    size_bytes: int = Field(description="Number of raw (decoded) bytes in content.")
+    filename: str
+    content: str = Field(description="Base64-encoded file bytes.")
+    encoding: Literal["base64"]
+    size_bytes: int = Field(description="Decoded byte count.")
     content_range: str | None = Field(
-        default=None,
-        description=(
-            "The Content-Range header of a ranged download, e.g. 'bytes 0-99/1000', whose "
-            "total tells how much of the file is left. Null when the whole file was returned."
-        ),
+        default=None, description="e.g. 'bytes 0-99/1000' for a ranged download; else null."
     )
 
 
@@ -294,14 +284,14 @@ def register_handwritten(
             size_bytes=len(content),
             content_range=response.headers.get("content-range"),
         )
-        # Text content must be set: left empty, FastMCP copies the structured payload
-        # into it, sending the encoded file twice and risking the Lambda payload limit.
-        note = (
-            f"Downloaded {filename} ({len(content)} bytes); the base64-encoded file is in "
-            "the structured result's content field."
-        )
+        # Empty text content would make FastMCP copy the whole payload into it.
         return ToolResult(
-            content=[TextContent(type="text", text=note)],
+            content=[
+                TextContent(
+                    type="text",
+                    text=f"Downloaded {filename} ({len(content)} bytes) as structured content.",
+                )
+            ],
             structured_content=result.model_dump(),
         )
 
