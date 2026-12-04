@@ -3,7 +3,7 @@ from functools import lru_cache
 
 from fastmcp import FastMCP
 
-from orchestramcp.client import build_http_client
+from orchestramcp.client import HideOAuthOnlyTools, build_http_client
 from orchestramcp.openapi_server import ApiSource, build_server
 from orchestramcp.spec import load_spec
 
@@ -58,13 +58,15 @@ def get_client(base_url: str):
 def get_mcp() -> FastMCP:
     """A spec that cannot be fetched raises rather than yielding a server missing that
     API's tools: an outage reads better than a tool surface that quietly shrank."""
-    return build_server(
+    server = build_server(
         ApiSource(load_spec(_spec_url()), get_client(_base_url())),
         ApiSource(load_spec(_platform_spec_url()), get_client(_platform_base_url())),
         ApiSource(load_spec(_agents_spec_url()), get_client(_agents_base_url())),
         include_deletes=_delete_enabled(),
         ui_base_url=_ui_base_url(),
     )
+    server.add_middleware(HideOAuthOnlyTools())
+    return server
 
 
 if __name__ == "__main__":
