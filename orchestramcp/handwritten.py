@@ -1,16 +1,15 @@
 import base64
-import json
 import statistics
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools.tool import ToolResult
-from mcp.types import ToolAnnotations
-from pydantic import UUID4, Field
+from mcp.types import TextContent, ToolAnnotations
+from pydantic import UUID4, BaseModel, Field
 
 from orchestramcp.errors import OrchestraAPIError
 
@@ -23,11 +22,7 @@ HANDWRITTEN_OPERATION_IDS = (
     "validate_pipeline",
 )
 
-# Cap on raw file bytes returned per call. Base64 inflates content by ~33% and the
-# Lambda response payload is hard-limited to ~6MB, so 3MiB raw (~4MiB encoded)
-# leaves headroom for the JSON-RPC and API Gateway wrapping. The result is returned
-# as a single text content block (no structuredContent) so the payload is not
-# duplicated in the response.
+# 3MiB raw is ~4MiB base64, sent once as structuredContent, under the ~6MB Lambda limit.
 MAX_DOWNLOAD_BYTES = 3 * 1024 * 1024
 
 _RANGE_EXAMPLE = f"bytes=0-{MAX_DOWNLOAD_BYTES - 1}"
@@ -38,6 +33,19 @@ _DOWNLOAD_DESCRIPTION = (
     f"fetch larger files in chunks by passing range_header (e.g. '{_RANGE_EXAMPLE}') "
     "and advancing the range each call."
 )
+
+
+class DownloadResult(BaseModel):
+    filename: str
+    content: str = Field(description="Base64-encoded file bytes.")
+    encoding: Literal["base64"]
+    size_bytes: int = Field(description="Decoded byte count.")
+    content_range: str | None = Field(
+        default=None, description="e.g. 'bytes 0-99/1000' for a ranged download; else null."
+    )
+
+
+_DOWNLOAD_OUTPUT_SCHEMA = DownloadResult.model_json_schema()
 
 
 # Mirrors the header's description in the public spec, which the generated tools inherit.
@@ -269,19 +277,27 @@ def register_handwritten(
                     )
                 chunks.append(chunk)
         content = b"".join(chunks)
-        result = {
-            "filename": filename,
-            "content": base64.b64encode(content).decode("utf-8"),
-            "encoding": "base64",
-            "size_bytes": len(content),
-        }
-        content_range = response.headers.get("content-range")
-        if content_range:
-            result["content_range"] = content_range
-        return ToolResult(content=json.dumps(result))
+        result = DownloadResult(
+            filename=filename,
+            content=base64.b64encode(content).decode("utf-8"),
+            encoding="base64",
+            size_bytes=len(content),
+            content_range=response.headers.get("content-range"),
+        )
+        # Empty text content would make FastMCP copy the whole payload into it.
+        return ToolResult(
+            content=[
+                TextContent(
+                    type="text",
+                    text=f"Downloaded {filename} ({len(content)} bytes) as structured content.",
+                )
+            ],
+            structured_content=result.model_dump(),
+        )
 
     @server.tool(
         description=_DOWNLOAD_DESCRIPTION.format(kind="log", note=""),
+        output_schema=_DOWNLOAD_OUTPUT_SCHEMA,
         annotations=ToolAnnotations(title="Download Task Run Log", readOnlyHint=True),
     )
     async def download_task_run_log(
@@ -298,6 +314,7 @@ def register_handwritten(
         description=_DOWNLOAD_DESCRIPTION.format(
             kind="artifact", note=" Artifacts such as a dbt manifest.json are often tens of MB."
         ),
+        output_schema=_DOWNLOAD_OUTPUT_SCHEMA,
         annotations=ToolAnnotations(title="Download Task Run Artifact", readOnlyHint=True),
     )
     async def download_task_run_artifact(
