@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from orchestramcp import server
-from tests.conftest import DELETE_TOOLS, EXPECTED_TOOLS
+from tests.conftest import AGENTS_V2_TOOLS, DELETE_TOOLS, EXPECTED_TOOLS
 
 
 async def test_get_mcp_builds_expected_surface():
@@ -18,6 +18,19 @@ async def test_deletes_hidden_when_disabled(monkeypatch):
 
     tool_names = {tool.name for tool in await server.get_mcp().list_tools()}
     assert tool_names == EXPECTED_TOOLS
+
+
+async def test_agents_v2_tools_are_added_only_when_enabled(monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_ENABLE_AGENTS_V2", "true")
+    server.get_mcp.cache_clear()
+
+    tool_names = {tool.name for tool in await server.get_mcp().list_tools()}
+    assert tool_names == EXPECTED_TOOLS | DELETE_TOOLS | AGENTS_V2_TOOLS | {"delete_agent_v2"}
+
+
+def test_agents_v2_spec_url_defaults_to_its_api_origin(monkeypatch):
+    monkeypatch.delenv("ORCHESTRA_AGENTS_V2_OPENAPI_URL")
+    assert server._agents_v2_spec_url() == "https://app.getorchestra.io/api/agents/v1/openapi.json"
 
 
 def test_invalid_environment_rejected(monkeypatch):

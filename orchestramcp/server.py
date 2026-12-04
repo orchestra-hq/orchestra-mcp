@@ -29,6 +29,10 @@ def _agents_base_url() -> str:
     return f"https://{_env()}.getorchestra.io/api/ai/v1"
 
 
+def _agents_v2_base_url() -> str:
+    return f"https://{_env()}.getorchestra.io/api/agents/v1"
+
+
 def _ui_base_url() -> str:
     return f"https://{_env()}.getorchestra.io"
 
@@ -43,6 +47,15 @@ def _platform_spec_url() -> str:
 
 def _agents_spec_url() -> str:
     return os.getenv("ORCHESTRA_AGENTS_OPENAPI_URL") or f"{_agents_base_url()}/openapi.json"
+
+
+def _agents_v2_spec_url() -> str:
+    return os.getenv("ORCHESTRA_AGENTS_V2_OPENAPI_URL") or f"{_agents_v2_base_url()}/openapi.json"
+
+
+def _agents_v2_enabled() -> bool:
+    """Agents v2 stays out of production until it launches; Terraform sets this elsewhere."""
+    return os.getenv("ORCHESTRA_ENABLE_AGENTS_V2", "false").strip().lower() in ("1", "true")
 
 
 def _delete_enabled() -> bool:
@@ -62,6 +75,11 @@ def get_mcp() -> FastMCP:
         ApiSource(load_spec(_spec_url()), get_client(_base_url())),
         ApiSource(load_spec(_platform_spec_url()), get_client(_platform_base_url())),
         ApiSource(load_spec(_agents_spec_url()), get_client(_agents_base_url())),
+        agents_v2=(
+            ApiSource(load_spec(_agents_v2_spec_url()), get_client(_agents_v2_base_url()))
+            if _agents_v2_enabled()
+            else None
+        ),
         include_deletes=_delete_enabled(),
         ui_base_url=_ui_base_url(),
     )

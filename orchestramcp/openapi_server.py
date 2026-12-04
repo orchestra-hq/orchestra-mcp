@@ -46,6 +46,7 @@ def build_server(
     include_deletes: bool = False,
     name: str = SERVER_NAME,
     ui_base_url: str = DEFAULT_UI_BASE_URL,
+    agents_v2: ApiSource | None = None,
 ) -> FastMCP:
     """Build an MCP server from the flagged operations of every Orchestra API.
 
@@ -54,7 +55,9 @@ def build_server(
     surface as a tool silently shadowed by another or suffixed to tell them apart.
     """
     prepared = []
-    for source in (engine, platform, agents):
+    for source in (engine, platform, agents, agents_v2):
+        if source is None:
+            continue
         spec = _prepare(source.spec, include_deletes)
         prepared.append((spec, source.client, tool_names(spec)))
 

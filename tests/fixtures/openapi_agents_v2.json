@@ -1,0 +1,866 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Orchestra Agents v2 API",
+    "description": "Agents defined in YAML.",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://app.getorchestra.io/api/agents/v1"
+    }
+  ],
+  "paths": {
+    "/agents": {
+      "get": {
+        "tags": [
+          "Agents"
+        ],
+        "summary": "List agents",
+        "description": "List the agents in the workspace the credential resolves to, including those managed by Orchestra, filtered to the agents the caller may view. Their YAML is not included; get an agent by id for it.",
+        "operationId": "list_agents_v2",
+        "parameters": [
+          {
+            "name": "X-Orchestra-Account-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid4"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers.",
+              "title": "X-Orchestra-Account-Id"
+            },
+            "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PageAgent"
+                  },
+                  "title": "Response List Agents V2"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-orchestra-mcp": true
+      },
+      "post": {
+        "tags": [
+          "Agents"
+        ],
+        "summary": "Create an agent",
+        "description": "Create an agent from its YAML, as version 1. Refused with 422, listing each error's path, when the YAML is invalid, and with 409 when the workspace already has an agent with its `id`.",
+        "operationId": "create_agent_v2",
+        "parameters": [
+          {
+            "name": "X-Orchestra-Account-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid4"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers.",
+              "title": "X-Orchestra-Account-Id"
+            },
+            "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveAgent"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageAgent"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-orchestra-mcp": true,
+        "security": [
+          {
+            "UserApiKey": []
+          },
+          {
+            "OAuth": [
+              "orchestra:write"
+            ]
+          }
+        ]
+      }
+    },
+    "/agents/{agent_id}": {
+      "get": {
+        "tags": [
+          "Agents"
+        ],
+        "summary": "Get an agent",
+        "description": "Get an agent with the YAML of its latest version. Returns 404 if the agent does not exist in the workspace the credential resolves to.",
+        "operationId": "get_agent_v2",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid4",
+              "description": "The id of the agent.",
+              "title": "Agent Id"
+            },
+            "description": "The id of the agent."
+          },
+          {
+            "name": "X-Orchestra-Account-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid4"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers.",
+              "title": "X-Orchestra-Account-Id"
+            },
+            "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicAgent"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-orchestra-mcp": true
+      },
+      "put": {
+        "tags": [
+          "Agents"
+        ],
+        "summary": "Update an agent",
+        "description": "Save the YAML as the agent's next version, or keep the latest version when the YAML parses to the same document. Its `id` must stay the agent's. Refused with 422 when the YAML is invalid, and with 403 for an agent managed by Orchestra.",
+        "operationId": "update_agent_v2",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid4",
+              "description": "The id of the agent.",
+              "title": "Agent Id"
+            },
+            "description": "The id of the agent."
+          },
+          {
+            "name": "X-Orchestra-Account-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid4"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers.",
+              "title": "X-Orchestra-Account-Id"
+            },
+            "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveAgent"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageAgent"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-orchestra-mcp": true,
+        "security": [
+          {
+            "UserApiKey": []
+          },
+          {
+            "OAuth": [
+              "orchestra:write"
+            ]
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Agents"
+        ],
+        "summary": "Delete an agent",
+        "description": "Delete an agent. Sessions already started keep running on their version, and its `id` is free to reuse. Agents managed by Orchestra cannot be deleted, and are refused with 403.",
+        "operationId": "delete_agent_v2",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid4",
+              "description": "The id of the agent.",
+              "title": "Agent Id"
+            },
+            "description": "The id of the agent."
+          },
+          {
+            "name": "X-Orchestra-Account-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid4"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers.",
+              "title": "X-Orchestra-Account-Id"
+            },
+            "description": "Act on this account rather than the one the credential resolves to. Omit it to use the credential's own account. An API key is issued to a single account, so it may only name that account; an OAuth token may name any account its grant covers."
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-orchestra-mcp": true,
+        "security": [
+          {
+            "UserApiKey": []
+          },
+          {
+            "OAuth": [
+              "orchestra:write"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ConnectionID": {
+        "type": "string",
+        "pattern": "^(?:[^\\r\\n\\u0085\\u2028\\u2029]+_[0-9]{5})?(?![\\s\\S])",
+        "description": "The ID of a connection the account holds, such as `snowflake_prod_01234`: a name, an underscore and five digits."
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "Integration": {
+        "properties": {
+          "integration": {
+            "$ref": "#/components/schemas/IntegrationsEnum"
+          },
+          "connection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SavedConnectionID"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "integration"
+        ],
+        "title": "Integration",
+        "description": "An integration the agent may use, named as on a pipeline task."
+      },
+      "IntegrationsEnum": {
+        "type": "string",
+        "enum": [
+          "AGILE_DATA_ENGINE",
+          "AIRBYTE_CLOUD",
+          "AIRBYTE_SERVER",
+          "AIRFLOW",
+          "ARCH",
+          "ASTRATO",
+          "ATTIO",
+          "ALTERYX_SERVER",
+          "ANTHROPIC",
+          "AWS_EC2",
+          "AWS_ECS",
+          "AWS_EMR",
+          "AWS_EKS",
+          "AWS_FIREHOSE",
+          "AWS_GLUE",
+          "AWS_LAMBDA",
+          "AWS_RDS",
+          "AWS_REDSHIFT",
+          "AWS_S3",
+          "AWS_BATCH",
+          "AWS_BEDROCK",
+          "AWS_CLOUDWATCH_LOGS",
+          "AWS_SAGEMAKER",
+          "AWS_SECRETS_MANAGER",
+          "AWS_SES",
+          "AWS_STEP_FUNCTIONS",
+          "AZURE",
+          "AZURE_CONTAINER_APPS",
+          "AZURE_DATA_FACTORY",
+          "AZURE_DATA_LAKE_STORAGE",
+          "AZURE_FUNCTIONS",
+          "AZURE_KEY_VAULT",
+          "AZURE_KUBERNETES_SERVICE",
+          "AZURE_LOGIC_APPS",
+          "AZURE_SYNAPSE_ANALYTICS",
+          "AZURE_VM",
+          "BAUPLAN",
+          "BOOMI",
+          "CDATA",
+          "CENSUS",
+          "CLICKHOUSE",
+          "COALESCE",
+          "COUNT",
+          "DATADOG",
+          "DATABRICKS",
+          "DATAPROC",
+          "DATAZEN",
+          "DBT",
+          "DBT_CORE",
+          "DLT",
+          "DOMO",
+          "DREMIO",
+          "DUCKDB",
+          "EMAIL",
+          "ESTUARY",
+          "ETLEAP",
+          "FABRIC",
+          "FABRIC_SYNAPSE",
+          "FIVETRAN",
+          "FORTRA",
+          "GCP_BIG_QUERY",
+          "GCP_CLOUD_RUN",
+          "GCP_CLOUD_FUNCTIONS",
+          "GCP_CLOUD_STORAGE",
+          "GCP_DATAFLOW",
+          "GCP_DATAFORM",
+          "GCP_DATASTREAM",
+          "GCP_LOOKER",
+          "GKE",
+          "GOOGLE_CHAT",
+          "GITHUB_ACTIONS",
+          "GITLAB",
+          "GOOGLE_CLOUD",
+          "HEVO",
+          "HEX",
+          "HIGHTOUCH",
+          "HTTP",
+          "HUBSPOT",
+          "INFORMATICA_IICS",
+          "INFORMATICA_POWERCENTER",
+          "KAFKA",
+          "KEBOOLA",
+          "KLEENE",
+          "LIGHTDASH",
+          "LINUX_SSH",
+          "MARIADB",
+          "MATILLION",
+          "MATILLION_ETL",
+          "METABASE",
+          "METAPLANE",
+          "MICROSOFT_TEAMS",
+          "MICROSTRATEGY",
+          "MONGODB",
+          "MOTHERDUCK",
+          "MYSQL",
+          "N8N",
+          "NIMBLE",
+          "NOTION",
+          "OMNI",
+          "OPEN_AI",
+          "ORCHESTRA",
+          "PARADIME",
+          "PAGER_DUTY",
+          "PINECONE",
+          "PORTABLE",
+          "POSTGRES",
+          "POWER_AUTOMATE",
+          "POWER_BI",
+          "PREFECT_CLOUD",
+          "PYTHON",
+          "QLIK",
+          "QLIK_REPLICATE",
+          "QUICKBOOKS",
+          "RENDER",
+          "RIVERY",
+          "RUDDERSTACK",
+          "SALESFORCE",
+          "SAP",
+          "SFTP",
+          "SHAREPOINT",
+          "SIGMA",
+          "SISENSE",
+          "SLACK",
+          "SNOWFLAKE",
+          "SNOWPLOW",
+          "SODA",
+          "SPOTFIRE",
+          "SQL_MESH",
+          "SQL_SERVER",
+          "STITCH",
+          "STREAMKAP",
+          "TABLEAU_CLOUD",
+          "TALEND_CLOUD",
+          "THOUGHTSPOT",
+          "TOBIKO_CLOUD",
+          "TYPESAFE",
+          "WEAVIATE",
+          "WEBHOOK",
+          "WELD",
+          "WINDOWS_SSH"
+        ],
+        "title": "IntegrationsEnum"
+      },
+      "PageAgent": {
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "format": "uuid4",
+            "title": "Agent Id"
+          },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "default_model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Model Name"
+          },
+          "repository_access": {
+            "type": "string",
+            "enum": [
+              "none",
+              "write"
+            ],
+            "title": "Repository Access"
+          },
+          "integrations": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Integration"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Integrations"
+          },
+          "latest_version_number": {
+            "type": "integer",
+            "title": "Latest Version Number"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "created_by": {
+            "type": "string",
+            "title": "Created By"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "type": "string",
+            "title": "Updated By"
+          },
+          "orchestra_managed": {
+            "type": "boolean",
+            "title": "Orchestra Managed",
+            "readOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "agent_id",
+          "slug",
+          "name",
+          "description",
+          "default_model_name",
+          "repository_access",
+          "integrations",
+          "latest_version_number",
+          "created_at",
+          "created_by",
+          "updated_at",
+          "updated_by",
+          "orchestra_managed"
+        ],
+        "title": "PageAgent",
+        "description": "An agent as the agent pages show it."
+      },
+      "PublicAgent": {
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "format": "uuid4",
+            "title": "Agent Id"
+          },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "default_model_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Model Name"
+          },
+          "repository_access": {
+            "type": "string",
+            "enum": [
+              "none",
+              "write"
+            ],
+            "title": "Repository Access"
+          },
+          "integrations": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Integration"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Integrations"
+          },
+          "latest_version_number": {
+            "type": "integer",
+            "title": "Latest Version Number"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "created_by": {
+            "type": "string",
+            "title": "Created By"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "type": "string",
+            "title": "Updated By"
+          },
+          "yaml": {
+            "type": "string",
+            "title": "Yaml"
+          },
+          "orchestra_managed": {
+            "type": "boolean",
+            "title": "Orchestra Managed",
+            "readOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "agent_id",
+          "slug",
+          "name",
+          "description",
+          "default_model_name",
+          "repository_access",
+          "integrations",
+          "latest_version_number",
+          "created_at",
+          "created_by",
+          "updated_at",
+          "updated_by",
+          "yaml",
+          "orchestra_managed"
+        ],
+        "title": "PublicAgent",
+        "description": "An agent with the YAML of its latest version."
+      },
+      "SaveAgent": {
+        "properties": {
+          "yaml": {
+            "type": "string",
+            "title": "Yaml"
+          }
+        },
+        "type": "object",
+        "required": [
+          "yaml"
+        ],
+        "title": "SaveAgent"
+      },
+      "SavedConnectionID": {
+        "$ref": "#/components/schemas/ConnectionID",
+        "minLength": 1
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    },
+    "securitySchemes": {
+      "UserApiKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A user API key, starting `orc_uat_`, passed as `Authorization: Bearer <API_KEY>`. It acts as the user who created it, with that user's own permissions, in the one or more workspaces it was created for. A key covering more than one workspace must name one with the `X-Orchestra-Account-Id` header. A read-only key works on endpoints that only read."
+      },
+      "OAuth": {
+        "type": "oauth2",
+        "description": "An access token issued to a user by Orchestra, passed as `Authorization: Bearer <ACCESS_TOKEN>`. Clients register themselves at the authorization server; there is no client secret.",
+        "flows": {
+          "authorizationCode": {
+            "authorizationUrl": "https://app.getorchestra.io/oauth/authorize",
+            "tokenUrl": "https://app.getorchestra.io/oauth/token",
+            "refreshUrl": "https://app.getorchestra.io/oauth/token",
+            "scopes": {
+              "orchestra:read": "Read data in the workspaces you can access.",
+              "orchestra:write": "Read and change data in the workspaces you can access."
+            }
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Agents",
+      "description": "Agents in your workspace, as YAML."
+    }
+  ],
+  "security": [
+    {
+      "UserApiKey": []
+    },
+    {
+      "OAuth": [
+        "orchestra:read"
+      ]
+    }
+  ]
+}

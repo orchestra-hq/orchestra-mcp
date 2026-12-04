@@ -9,6 +9,14 @@ from orchestramcp.server import get_client, get_mcp
 LIVE_SPEC = str(Path(__file__).parent / "fixtures" / "openapi_live.json")
 PLATFORM_SPEC = str(Path(__file__).parent / "fixtures" / "openapi_platform.json")
 AGENTS_SPEC = str(Path(__file__).parent / "fixtures" / "openapi_agents.json")
+AGENTS_V2_SPEC = str(Path(__file__).parent / "fixtures" / "openapi_agents_v2.json")
+
+AGENTS_V2_TOOLS = {
+    "create_agent_v2",
+    "get_agent_v2",
+    "list_agents_v2",
+    "update_agent_v2",
+}
 
 DELETE_TOOLS = {
     "delete_agent",
@@ -111,6 +119,8 @@ def orchestra_env():
     os.environ["ORCHESTRA_OPENAPI_URL"] = LIVE_SPEC
     os.environ["ORCHESTRA_PLATFORM_OPENAPI_URL"] = PLATFORM_SPEC
     os.environ["ORCHESTRA_AGENTS_OPENAPI_URL"] = AGENTS_SPEC
+    os.environ["ORCHESTRA_AGENTS_V2_OPENAPI_URL"] = AGENTS_V2_SPEC
+    os.environ.pop("ORCHESTRA_ENABLE_AGENTS_V2", None)
     os.environ.pop("ORCHESTRA_ENABLE_DELETE", None)
     get_mcp.cache_clear()
     yield
@@ -119,6 +129,8 @@ def orchestra_env():
         "ORCHESTRA_OPENAPI_URL",
         "ORCHESTRA_PLATFORM_OPENAPI_URL",
         "ORCHESTRA_AGENTS_OPENAPI_URL",
+        "ORCHESTRA_AGENTS_V2_OPENAPI_URL",
+        "ORCHESTRA_ENABLE_AGENTS_V2",
         "ORCHESTRA_API_KEY",
         "ORCHESTRA_ENABLE_DELETE",
     ):
