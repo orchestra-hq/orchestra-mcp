@@ -43,10 +43,10 @@ def build_server(
     engine: ApiSource,
     platform: ApiSource,
     agents: ApiSource,
-    agents_v2: ApiSource | None = None,
     include_deletes: bool = False,
     name: str = SERVER_NAME,
     ui_base_url: str = DEFAULT_UI_BASE_URL,
+    agents_v2: ApiSource | None = None,
 ) -> FastMCP:
     """Build an MCP server from the flagged operations of every Orchestra API.
 
