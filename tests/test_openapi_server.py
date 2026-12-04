@@ -16,6 +16,7 @@ SAMPLE = str(Path(__file__).parent / "fixtures" / "openapi_sample.json")
 LIVE = str(Path(__file__).parent / "fixtures" / "openapi_live.json")
 PLATFORM = str(Path(__file__).parent / "fixtures" / "openapi_platform.json")
 AGENTS = str(Path(__file__).parent / "fixtures" / "openapi_agents.json")
+AGENTS_V2 = str(Path(__file__).parent / "fixtures" / "openapi_agents_v2.json")
 
 # Ceilings on the surface every model call re-reads, set just above the current
 # live numbers (76 tools, ~122 KB) so routine upstream growth trips the test and
@@ -27,6 +28,7 @@ MAX_SCHEMA_BYTES = 126_000
 ENGINE_BASE_URL = "https://example.com/api/engine"
 PLATFORM_BASE_URL = "https://example.com/public/v1"
 AGENTS_BASE_URL = "https://example.com/api/ai/v1"
+AGENTS_V2_BASE_URL = "https://example.com/api/agents/v1"
 
 
 def _client(base_url=ENGINE_BASE_URL, handler=None):
@@ -242,6 +244,22 @@ async def test_agents_tool_calls_through_the_agents_client():
         await client.call_tool("list_agents", {})
 
     assert calls == [f"{AGENTS_BASE_URL}/agents"]
+
+
+async def test_agents_v2_tool_calls_through_the_agents_v2_client():
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, str(request.url), json.loads(request.content)))
+        return httpx.Response(201, json={})
+
+    server = _server(
+        agents_v2=ApiSource(load_spec(AGENTS_V2), _client(AGENTS_V2_BASE_URL, handler))
+    )
+    async with Client(server) as client:
+        await client.call_tool("create_agent_v2", {"yaml": "kind: agent"})
+
+    assert calls == [("POST", f"{AGENTS_V2_BASE_URL}/agents", {"yaml": "kind: agent"})]
 
 
 async def test_agent_session_history_is_exposed_only_as_messages():

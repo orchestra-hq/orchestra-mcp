@@ -43,6 +43,7 @@ def build_server(
     engine: ApiSource,
     platform: ApiSource,
     agents: ApiSource,
+    agents_v2: ApiSource | None = None,
     include_deletes: bool = False,
     name: str = SERVER_NAME,
     ui_base_url: str = DEFAULT_UI_BASE_URL,
@@ -54,7 +55,9 @@ def build_server(
     surface as a tool silently shadowed by another or suffixed to tell them apart.
     """
     prepared = []
-    for source in (engine, platform, agents):
+    for source in (engine, platform, agents, agents_v2):
+        if source is None:
+            continue
         spec = _prepare(source.spec, include_deletes)
         prepared.append((spec, source.client, tool_names(spec)))
 
