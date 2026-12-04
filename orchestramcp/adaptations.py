@@ -5,6 +5,7 @@ from mcp.types import ToolAnnotations
 DELETE_NEEDS_OAUTH = (
     "Only runs for a user signed in with OAuth; with an Orchestra API key it is refused."
 )
+OAUTH_ONLY_TAG = "oauth-only"
 
 
 @dataclass(frozen=True)
@@ -74,4 +75,5 @@ def adapt_component(route, component) -> None:
             component.description = adaptation.description
     if route.method.upper() == "DELETE":
         component.description = f"{component.description or ''} {DELETE_NEEDS_OAUTH}".strip()
+        component.tags = {*component.tags, OAUTH_ONLY_TAG}
     component.annotations = annotations
