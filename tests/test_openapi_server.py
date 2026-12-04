@@ -18,11 +18,11 @@ PLATFORM = str(Path(__file__).parent / "fixtures" / "openapi_platform.json")
 AGENTS = str(Path(__file__).parent / "fixtures" / "openapi_agents.json")
 
 # Ceilings on the surface every model call re-reads, set just above the current
-# live numbers (76 tools, ~122 KB) so routine upstream growth trips the test and
+# live numbers (77 tools, ~104 KB) so routine upstream growth trips the test and
 # gets looked at. Raising them is a decision, not a formality: check first whether
 # the growth is worth its tokens, and whether coarsening in spec.py would pay for it.
 MAX_TOOLS = 78
-MAX_SCHEMA_BYTES = 126_000
+MAX_SCHEMA_BYTES = 108_000
 
 ENGINE_BASE_URL = "https://example.com/api/engine"
 PLATFORM_BASE_URL = "https://example.com/public/v1"
@@ -124,6 +124,46 @@ async def test_coarsening_shrinks_pipeline_body_but_keeps_wrapper_fields():
     create = tools["create_pipeline"].parameters
     assert len(json.dumps(create)) < 5_000
     assert "published" in create["properties"]
+
+
+async def test_no_tool_lists_the_integration_names():
+    tools = await _tools_by_name(_server(include_deletes=True))
+    listing = [
+        name for name, tool in tools.items() if "AIRBYTE_CLOUD" in json.dumps(tool.parameters)
+    ]
+    assert listing == []
+    integration = tools["get_integration"].parameters["properties"]["integration"]
+    assert integration["type"] == "string"
+    assert "list_integration_connections" in integration["description"]
+
+
+async def test_unknown_integration_is_refused_with_the_valid_names(monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        detail = [
+            {"loc": ["path", "integration"], "msg": "Input should be 'DBT_CORE' or 'SNOWFLAKE'"}
+        ]
+        return httpx.Response(422, json={"detail": detail})
+
+    monkeypatch.setenv("ORCHESTRA_API_KEY", "an-api-key")
+    engine = build_http_client(ENGINE_BASE_URL)
+    engine._transport = httpx.MockTransport(handler)
+    server = build_server(
+        ApiSource(load_spec(LIVE), engine),
+        ApiSource(load_spec(PLATFORM), _client(PLATFORM_BASE_URL)),
+        ApiSource(load_spec(AGENTS), _client(AGENTS_BASE_URL)),
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "get_integration", {"integration": "SNOWFLAK"}, raise_on_error=False
+        )
+
+    assert calls and calls[0].endswith("/integrations/SNOWFLAK")
+    assert result.is_error
+    assert "'DBT_CORE' or 'SNOWFLAKE'" in result.content[0].text
 
 
 async def test_validate_pipeline_takes_a_pipeline_and_posts_it_raw():

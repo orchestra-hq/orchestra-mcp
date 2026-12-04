@@ -1,5 +1,6 @@
 import json
 import re
+from copy import deepcopy
 from pathlib import Path
 
 import httpx
@@ -22,14 +23,28 @@ _SUBSCHEMA_KEYS = ("items", "additionalProperties", "not", "if", "then", "else")
 _SUBSCHEMA_LISTS = ("allOf", "anyOf", "oneOf", "prefixItems")
 _SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions")
 
-# Component schemas replaced with a generic object to keep tool schemas small. The
-# structure is described instead of enumerated; the validate_pipeline tool checks it.
+# Component schemas replaced with a described stand-in to keep tool schemas small.
+# FastMCP inlines a component into every tool that references it, so a large one is
+# paid for once per tool. The stand-in describes it instead, and the API still
+# validates what is sent.
 COARSEN_SCHEMAS = {
-    "PipelineModel": (
-        "Pipeline definition as JSON, matching the pipeline YAML structure "
-        "(required top-level keys: version, name, pipeline). "
-        "Validate it with the validate_pipeline tool before submitting."
-    ),
+    "PipelineModel": {
+        "type": "object",
+        "additionalProperties": True,
+        "description": (
+            "Pipeline definition as JSON, matching the pipeline YAML structure "
+            "(required top-level keys: version, name, pipeline). "
+            "Validate it with the validate_pipeline tool before submitting."
+        ),
+    },
+    "IntegrationsEnum": {
+        "type": "string",
+        "description": (
+            "Integration name in upper snake case, such as SNOWFLAKE or DBT_CORE, as in the "
+            "integration field list_integration_connections returns. An unknown name is "
+            "refused with the list of valid ones."
+        ),
+    },
 }
 
 
@@ -100,16 +115,12 @@ def select_mcp_spec(
 
 
 def coarsen_spec(spec: dict) -> dict:
-    """Replace the oversized component schemas in COARSEN_SCHEMAS with a described
-    object. Mutates ``spec`` in place and returns it."""
+    """Replace the oversized component schemas in COARSEN_SCHEMAS with their described
+    stand-ins. Mutates ``spec`` in place and returns it."""
     schemas = spec.get("components", {}).get("schemas", {})
-    for name, description in COARSEN_SCHEMAS.items():
+    for name, replacement in COARSEN_SCHEMAS.items():
         if name in schemas:
-            schemas[name] = {
-                "type": "object",
-                "additionalProperties": True,
-                "description": description,
-            }
+            schemas[name] = deepcopy(replacement)
     return spec
 
 
