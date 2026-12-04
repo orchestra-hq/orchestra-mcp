@@ -44,7 +44,7 @@ class _BearerAuth(httpx.Auth):
 class HideOAuthOnlyTools(Middleware):
     """Leave the OAuth-only tools out of the list given to a caller holding an API key.
 
-    The API key's calls to them are refused, so offering them only asks the caller,
+    Calls to them with an API key are refused, so offering them only asks the caller,
     and whoever approves its tool calls, to try something that cannot work.
     """
 
