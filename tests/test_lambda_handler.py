@@ -6,7 +6,7 @@ import pytest
 
 from orchestramcp import oauth
 from orchestramcp.lambda_handler import handler
-from tests.conftest import EXPECTED_TOOLS, api_gateway_event, mcp_post_event
+from tests.conftest import DELETE_TOOLS, EXPECTED_TOOLS, api_gateway_event, mcp_post_event
 
 
 @pytest.fixture
@@ -117,12 +117,20 @@ def test_initialize_via_lambda_handler(lambda_context):
     assert body["result"]["serverInfo"]["name"] == "Orchestra MCP Server"
 
 
-def test_tools_list_via_lambda_handler(lambda_context):
-    response = handler(mcp_post_event("tools/list"), lambda_context)
+@pytest.mark.parametrize(
+    "credential, lists_deletes",
+    [
+        pytest.param("test-api-key", False, id="api key"),
+        pytest.param("header.payload.signature", True, id="oauth token"),
+    ],
+)
+def test_tools_list_via_lambda_handler(lambda_context, credential, lists_deletes):
+    response = handler(mcp_post_event("tools/list", api_key=credential), lambda_context)
 
     body = json.loads(response["body"])
     tool_names = {tool["name"] for tool in body["result"]["tools"]}
     assert EXPECTED_TOOLS.issubset(tool_names)
+    assert DELETE_TOOLS & tool_names == (DELETE_TOOLS if lists_deletes else set())
 
 
 def test_api_key_applied_per_request(lambda_context):

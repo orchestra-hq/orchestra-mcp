@@ -6,13 +6,39 @@ import pytest
 from orchestramcp import server
 from tests.conftest import DELETE_TOOLS, EXPECTED_TOOLS
 
+OAUTH_TOKEN = "header.payload.signature"
 
-async def test_get_mcp_builds_expected_surface():
+
+async def test_get_mcp_builds_expected_surface(monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_API_KEY", OAUTH_TOKEN)
     tool_names = {tool.name for tool in await server.get_mcp().list_tools()}
     assert tool_names == EXPECTED_TOOLS | DELETE_TOOLS
 
 
+@pytest.mark.parametrize(
+    "credential",
+    [pytest.param("an-api-key", id="api key"), pytest.param(None, id="no credential")],
+)
+async def test_oauth_only_tools_hidden_without_an_oauth_token(monkeypatch, credential):
+    if credential is not None:
+        monkeypatch.setenv("ORCHESTRA_API_KEY", credential)
+
+    tool_names = {tool.name for tool in await server.get_mcp().list_tools()}
+    assert tool_names == EXPECTED_TOOLS
+
+
+async def test_oauth_only_tools_follow_each_requests_credential(monkeypatch):
+    mcp = server.get_mcp()
+
+    monkeypatch.setenv("ORCHESTRA_API_KEY", "an-api-key")
+    assert not DELETE_TOOLS & {tool.name for tool in await mcp.list_tools()}
+
+    monkeypatch.setenv("ORCHESTRA_API_KEY", OAUTH_TOKEN)
+    assert DELETE_TOOLS <= {tool.name for tool in await mcp.list_tools()}
+
+
 async def test_deletes_hidden_when_disabled(monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_API_KEY", OAUTH_TOKEN)
     monkeypatch.setenv("ORCHESTRA_ENABLE_DELETE", "false")
     server.get_mcp.cache_clear()
 

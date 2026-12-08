@@ -212,9 +212,10 @@ Valid values:
 ### (Optional) Disable destructive deletion
 
 The delete tools are registered by default, but only run for a user signed in with OAuth to
-the hosted endpoint: called with an Orchestra API key, including when running the server
-locally, they are refused. To hide them, set `ORCHESTRA_ENABLE_DELETE` to anything other
-than `true` (in any case) or `1` before starting the server:
+the hosted endpoint, so they are listed only for such a user: a caller with an Orchestra API
+key, including the server run locally, is not offered them, and a call to one is refused. To
+remove them for every caller, set `ORCHESTRA_ENABLE_DELETE` to anything other than `true`
+(in any case) or `1` before starting the server:
 
 ```bash
 export ORCHESTRA_ENABLE_DELETE="false"

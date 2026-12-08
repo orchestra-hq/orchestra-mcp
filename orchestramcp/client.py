@@ -1,10 +1,14 @@
 import os
 import secrets
+from collections.abc import Sequence
 
 import httpx
+import mcp.types as mt
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import Tool
 
-from orchestramcp.adaptations import DELETE_NEEDS_OAUTH
+from orchestramcp.adaptations import DELETE_NEEDS_OAUTH, OAUTH_ONLY_TAG
 from orchestramcp.errors import (
     STATUS_HINTS,
     SUPPORT_ID_HEADER,
@@ -35,6 +39,24 @@ class _BearerAuth(httpx.Auth):
             raise ToolError(DELETE_NEEDS_OAUTH)
         request.headers["Authorization"] = f"Bearer {token}"
         yield request
+
+
+class HideOAuthOnlyTools(Middleware):
+    """Leave the OAuth-only tools out of the list given to a caller holding an API key.
+
+    Calls to them with an API key are refused, so offering them only asks the caller,
+    and whoever approves its tool calls, to try something that cannot work.
+    """
+
+    async def on_list_tools(
+        self,
+        context: MiddlewareContext[mt.ListToolsRequest],
+        call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
+    ) -> Sequence[Tool]:
+        tools = await call_next(context)
+        if looks_like_jwt(os.getenv("ORCHESTRA_API_KEY", "")):
+            return tools
+        return [tool for tool in tools if OAUTH_ONLY_TAG not in tool.tags]
 
 
 async def _add_support_id(request: httpx.Request) -> None:
