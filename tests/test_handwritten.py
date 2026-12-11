@@ -167,11 +167,10 @@ async def test_download_max_bytes_allows_a_bulk_read():
     assert _download_result(result)["size_bytes"] == len(data)
 
 
-async def test_download_refuses_a_range_over_max_bytes():
-    # Also what happens when the server ignores Range and sends a large file.
-    handler, _ = _file_server(b"x" * (CHUNK_BYTES * 2), honour_range=False)
+async def test_download_refuses_a_response_that_ignores_the_range():
+    handler, _ = _file_server(b"x" * 10, honour_range=False)
     async with Client(_server(handler)) as client:
-        with pytest.raises(ToolError, match="smaller range_header"):
+        with pytest.raises(ToolError, match="ignored the requested range"):
             await client.call_tool("download_task_run_log", ARGS)
 
 
@@ -793,7 +792,9 @@ ACCOUNT_ROUTES = {
     r"/pipeline_runs$": _page([{"id": "run-1", "pipelineId": "pipe-1"}]),
     r"/public/task_runs/[^/]+$": {"id": "tr-1", "pipelineRunId": "run-1", "taskName": "load"},
     r"/task_runs$": _page([{"id": "tr-1", "pipelineRunId": "run-1", "taskName": "load"}]),
-    r"/download$": lambda request: httpx.Response(200, content=b"data"),
+    r"/download$": lambda request: httpx.Response(
+        206, content=b"data", headers={"Content-Range": "bytes 0-3/4"}
+    ),
     r"/logs$": {"filenames": ["run.log"], "files": {}},
     r"/artifacts$": {"filenames": []},
     r"/pipelines/data$": {"pipeline": {}},
