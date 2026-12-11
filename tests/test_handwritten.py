@@ -191,6 +191,16 @@ async def test_download_narrows_a_range_to_max_bytes(range_header, expected):
     assert calls[0][1] == expected
 
 
+@pytest.mark.parametrize("range_header", ["bytes=0-1,5-99999", "bytes=-", "items=0-5"])
+async def test_download_refuses_a_range_it_cannot_narrow(range_header):
+    handler, calls = _file_server(b"x" * 100)
+    async with Client(_server(handler)) as client:
+        with pytest.raises(ToolError, match="one range"):
+            await client.call_tool("download_task_run_log", {**ARGS, "range_header": range_header})
+
+    assert calls == []
+
+
 @pytest.mark.parametrize("range_header", [None, "bytes=-25000"])
 async def test_download_empty_file_returns_empty_content_for_its_start_or_end(range_header):
     async with Client(_server(_file_server(b"")[0])) as client:

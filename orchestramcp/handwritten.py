@@ -340,11 +340,12 @@ def register_handwritten(
 
 
 def _clamp_range(byte_range: str, max_bytes: int) -> str:
-    """Narrow a single 'bytes=' range to at most max_bytes; anything else is sent as-is."""
+    """Narrow a single 'bytes=' range to at most max_bytes."""
     unit, _, spec = byte_range.strip().partition("=")
     first, dash, last = spec.partition("-")
     if unit != "bytes" or not dash or not (first + last).isdecimal():
-        return byte_range
+        # Anything else could return more than max_bytes.
+        raise ToolError(f"range_header must be one range like 'bytes=0-99', not {byte_range!r}.")
     if not first:  # a suffix: the last N bytes
         return f"bytes=-{min(int(last), max_bytes)}"
     end = int(first) + max_bytes - 1
