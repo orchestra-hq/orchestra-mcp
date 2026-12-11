@@ -267,8 +267,6 @@ def register_handwritten(
         account_id: UUID | None,
     ) -> ToolResult:
         max_bytes = max(4, min(max_bytes, MAX_DOWNLOAD_BYTES))
-        if range_header and "," in range_header:
-            raise ToolError("range_header takes a single range, e.g. 'bytes=0-29999'.")
         headers = _account_headers(account_id)
         if range_header:
             headers["Range"] = range_header
@@ -293,7 +291,7 @@ def register_handwritten(
             r"bytes (\d+)-\d+/(\d+|\*)", response.headers.get("content-range", "")
         )
         if range_header and not served:
-            raise ToolError(f"The server ignored range_header for {filename}.")
+            raise ToolError(f"No single byte range served for {filename}; send one range.")
         start, total = (int(served[1]), served[2]) if served else (0, None)
         # A compressed body's length is not its decoded length.
         if not total and response.headers.get("content-encoding", "identity") == "identity":

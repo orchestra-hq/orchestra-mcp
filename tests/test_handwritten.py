@@ -309,7 +309,7 @@ async def test_download_unsatisfiable_range_keeps_its_hint_through_the_error_hoo
 
 @pytest.mark.parametrize(
     ("range_header", "match"),
-    [("bytes=0-9,20-29", "single range"), ("bytes=-10", "ignored range_header")],
+    [("bytes=0-9,20-29", "single byte range"), ("bytes=-10", "single byte range")],
 )
 async def test_download_refuses_ranges_it_cannot_honour(range_header, match):
     # The server ignores Range and sends the whole file.
