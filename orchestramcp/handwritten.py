@@ -33,7 +33,7 @@ MAX_DOWNLOAD_BYTES = 3 * 1024 * 1024
 _DOWNLOAD_DESCRIPTION = (
     "Download part of a task run {kind} file.{note} Returns up to max_bytes from the start, "
     "or from the byte range in range_header (e.g. 'bytes=-25000' for the end). content_range "
-    "gives the bytes returned and the file size. UTF-8 content comes back as text, "
+    "gives the bytes returned and the file size; past the end returns nothing. UTF-8 content comes back as text, "
     "anything else base64-encoded."
 )
 
@@ -281,10 +281,8 @@ def register_handwritten(
                     raise ToolError(f"The server ignored the requested range for {filename}.")
                 content = await response.aread()
         except OrchestraAPIError as exc:
-            # An empty file satisfies no range, so reading its start or end is not an error.
-            if exc.status_code != 416 or not re.fullmatch(r"bytes=0?-\d*", byte_range):
-                hint = " The range is past the end of the file." if exc.status_code == 416 else ""
-                raise ToolError(f"Download of {filename} failed: {exc}.{hint}") from exc
+            if exc.status_code != 416:  # 416: nothing there, e.g. past the end or an empty file
+                raise ToolError(f"Download of {filename} failed: {exc}.") from exc
         try:
             encoded, encoding = content.decode(), "utf-8"
         except UnicodeDecodeError:  # binary, or a character cut at the range's edge
@@ -351,7 +349,7 @@ def _clamp_range(byte_range: str, max_bytes: int) -> str:
     if not first:  # a suffix: the last N bytes
         return f"bytes=-{min(int(last), max_bytes)}"
     end = int(first) + max_bytes - 1
-    return f"bytes={first}-{min(int(last), end) if last else end}"
+    return f"bytes={first}-{min(int(last or end), end)}"
 
 
 def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: str) -> None:

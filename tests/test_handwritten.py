@@ -230,7 +230,7 @@ async def test_download_http_error_raises_tool_error():
             await client.call_tool("download_task_run_log", ARGS)
 
 
-async def test_download_range_past_the_end_keeps_its_hint_through_the_error_hook():
+async def test_download_range_past_the_end_returns_nothing_through_the_error_hook():
     os.environ["ORCHESTRA_API_KEY"] = "test-api-key"
     client = build_http_client("https://example.com/api/engine")
     client._transport = httpx.MockTransport(_file_server(b"short")[0])
@@ -238,8 +238,9 @@ async def test_download_range_past_the_end_keeps_its_hint_through_the_error_hook
     register_handwritten(server, client, "https://stage.getorchestra.io")
 
     async with Client(server) as mcp:
-        with pytest.raises(ToolError, match="past the end"):
-            await mcp.call_tool("download_task_run_log", {**ARGS, "range_header": "bytes=99-"})
+        result = await mcp.call_tool("download_task_run_log", {**ARGS, "range_header": "bytes=99-"})
+
+    assert _download_result(result)["content"] == ""
 
 
 # --- composite triage tools ---
