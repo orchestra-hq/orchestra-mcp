@@ -1001,7 +1001,63 @@ def test_profile_of_untimed_rows_has_no_critical_path_or_slowest():
     # dbt-project-evaluator checks report no durations.
     rows = [{"id": "c1", "name": "fct_too_many_joins"}, {"id": "c2", "dependsOn": ["c1"]}]
 
-    profile = _profile(rows, top=10)
+    profile, _ = _profile(rows, top=10)
 
     assert "criticalPath" not in profile
     assert "slowest" not in profile
+
+
+async def test_profile_run_profiles_critical_path_tasks_beyond_the_displayed_cap():
+    # A chain longer than the displayed critical path, its longest task at the end.
+    chain = [_task_run(f"t{i}", 10, [f"t{i - 1}"] if i else []) for i in range(40)]
+    chain[-1] = _task_run("t39", 900, ["t38"])
+    profiled = []
+
+    def operations(request):
+        profiled.append(request.url.params["task_run_id"])
+        return _page([])
+
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page(chain),
+            r"/task_runs$": _page([]),
+            r"/operations$": operations,
+        }
+    )
+
+    async with Client(server) as client:
+        await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    assert profiled[0] == "tr-t39"
+
+
+async def test_profile_run_refuses_a_task_run_from_another_pipeline_run():
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([_task_run("dbt", 60)]),
+            r"/public/task_runs/[^/]+$": {"id": "tr-x", "pipelineRunId": "run-2"},
+            r"/task_runs$": _page([]),
+        }
+    )
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match="belongs to pipeline run run-2"):
+            await client.call_tool(
+                "profile_run", {"pipeline_run_id": "run-1", "task_run_id": "tr-x"}
+            )
+
+
+async def test_profile_run_marks_a_task_run_longer_than_the_window_truncated():
+    long_run = _task_run("dbt", 8 * 24 * 3600)
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([long_run]),
+            r"/task_runs$": _page([]),
+            r"/operations$": _page([_operation("stg", 1)]),
+        }
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    assert result.data["operations"][0]["truncated"] is True

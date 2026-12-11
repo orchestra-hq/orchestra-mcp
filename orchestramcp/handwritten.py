@@ -228,12 +228,13 @@ def _critical_path(
     return path, slack, fan_out
 
 
-def _profile(rows: list[dict], top: int) -> dict:
+def _profile(rows: list[dict], top: int) -> tuple[dict, list[str]]:
     """Where the time went across rows sharing one DAG: tasks of a run, or operations.
 
     Each row has ``id``, ``seconds`` and ``dependsOn`` plus display fields. Comparing
     criticalPathSeconds to wallClockSeconds separates a DAG-bound run (they match) from
-    one waiting on threads or slots (wall clock well above the critical path).
+    one waiting on threads or slots (wall clock well above the critical path). Also
+    returns the full critical path, since the displayed one is capped.
     """
     durations = {row["id"]: row.get("seconds") or 0 for row in rows}
     path, slack, fan_out = _critical_path(
@@ -261,7 +262,7 @@ def _profile(rows: list[dict], top: int) -> dict:
     by_id = {row["id"]: row for row in rows}
     timed = [row for row in rows if row.get("seconds")]
     slowest = sorted(timed, key=lambda row: row["seconds"], reverse=True)[:top]
-    return _compact(
+    profile = _compact(
         {
             "wallClockSeconds": wall_clock,
             "summedSeconds": summed,
@@ -275,6 +276,7 @@ def _profile(rows: list[dict], top: int) -> dict:
             "slowest": [display(row) for row in slowest],
         }
     )
+    return profile, path
 
 
 def _operation_row(operation: dict) -> dict:
@@ -799,7 +801,7 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
             ),
         }
 
-    async def _operations(task_run: dict, account_id: UUID | None) -> tuple[list[dict], int]:
+    async def _operations(task_run: dict, account_id: UUID | None) -> tuple[list[dict], int, bool]:
         """A task run's operations, trimmed to profiling fields, pages fetched concurrently.
 
         /operations serves the last 24 hours unless given a window, even when filtered
@@ -811,6 +813,12 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
         except (TypeError, ValueError):
             time_from = datetime.now(tz=UTC) - timedelta(hours=MAX_WINDOW_HOURS - 1)
         time_to = time_from + timedelta(hours=MAX_WINDOW_HOURS) - timedelta(seconds=1)
+        # The API serves at most a 7-day window, so a longer task run is cut short.
+        try:
+            ended = datetime.fromisoformat(task_run["completedAt"])
+        except (KeyError, TypeError, ValueError):
+            ended = datetime.now(tz=UTC)
+        window_cut = ended > time_to
         params = {
             "task_run_id": task_run["id"],
             "time_from": time_from.isoformat(),
@@ -831,7 +839,7 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
         pages = math.ceil(min(total, MAX_OPERATIONS_PER_TASK_RUN) / OPERATIONS_PAGE_SIZE)
         for batch, _ in await asyncio.gather(*(page(n) for n in range(2, pages + 1))):
             rows.extend(batch)
-        return rows, total
+        return rows, total, window_cut
 
     @server.tool(
         description=(
@@ -907,15 +915,21 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
             )
             for run in task_runs
         ]
-        tasks = _profile(task_rows, top)
+        tasks, task_path = _profile(task_rows, top)
 
         if task_run_id:
-            targets = [run for run in task_runs if run.get("id") == task_run_id] or [
-                await _get(f"/public/task_runs/{task_run_id}", account_id=account_id)
-            ]
+            targets = [run for run in task_runs if run.get("id") == task_run_id]
+            if not targets:
+                target = await _get(f"/public/task_runs/{task_run_id}", account_id=account_id)
+                if target.get("pipelineRunId") != pipeline_run_id:
+                    raise ToolError(
+                        f"Task run {task_run_id} belongs to pipeline run "
+                        f"{target.get('pipelineRunId')}, not {pipeline_run_id}."
+                    )
+                targets = [target]
         else:
-            runs_by_task = {run.get("taskId"): run for run in task_runs}
-            on_path = [runs_by_task[node["id"]] for node in tasks.get("criticalPath", [])]
+            runs_by_task = {(run.get("taskId") or run.get("id")): run for run in task_runs}
+            on_path = [runs_by_task[node] for node in task_path]
             targets = sorted(
                 on_path,
                 key=lambda run: (
@@ -926,7 +940,7 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
 
         operation_profiles = []
         for target in targets:
-            rows, total = await _operations(target, account_id)
+            rows, total, window_cut = await _operations(target, account_id)
             if not rows:
                 continue
             by_type: dict[str, dict] = defaultdict(lambda: {"count": 0, "seconds": 0.0})
@@ -951,14 +965,14 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
                     "task": target.get("taskName"),
                     "integration": target.get("integration"),
                     "operationCount": total,
-                    "truncated": total > len(rows),
+                    "truncated": total > len(rows) or window_cut,
                     "secondsByType": {
                         kind: {"count": agg["count"], "seconds": round(agg["seconds"], 1)}
                         for kind, agg in sorted(
                             by_type.items(), key=lambda item: item[1]["seconds"], reverse=True
                         )
                     },
-                    **_profile(rows, top),
+                    **_profile(rows, top)[0],
                     "problemCount": len(problems),
                     "problems": problems[:top],
                 }
