@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import re
 from datetime import datetime, timedelta
@@ -10,6 +11,7 @@ from fastmcp.exceptions import ToolError
 
 from orchestramcp.client import build_http_client
 from orchestramcp.handwritten import (
+    CHUNK_BYTES,
     LOG_TAIL_BYTES,
     MAX_ARTIFACT_NAMES,
     MAX_DOWNLOAD_BYTES,
@@ -45,32 +47,67 @@ async def test_lineage_url_uses_ui_base():
     assert result.data == "https://stage.getorchestra.io/pipeline-runs/r1/lineage"
 
 
-async def test_download_log_base64_encodes_with_range():
+def _file_server(data: bytes, honour_range: bool = True):
+    """Serve ``data`` the way the download endpoints do, recording each Range asked for."""
     calls = []
 
     def handler(request):
         calls.append((str(request.url), request.headers.get("Range")))
-        return httpx.Response(200, content=b"hello logs")
-
-    async with Client(_server(handler)) as client:
-        result = await client.call_tool(
-            "download_task_run_log",
-            {
-                "pipeline_run_id": "pr",
-                "task_run_id": "tr",
-                "filename": "run.log",
-                "range_header": "bytes=-10",
-            },
+        if not honour_range:
+            return httpx.Response(200, content=data)
+        if not data:
+            return httpx.Response(416, headers={"Content-Range": "bytes */0"})
+        first, last = request.headers["Range"].removeprefix("bytes=").split("-")
+        start = max(0, len(data) - int(last)) if first == "" else int(first)
+        end = len(data) - 1 if first == "" or not last else min(int(last), len(data) - 1)
+        if start >= len(data):
+            return httpx.Response(416, headers={"Content-Range": f"bytes */{len(data)}"})
+        return httpx.Response(
+            206,
+            content=data[start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(data)}"},
         )
 
-    data = _download_result(result)
-    assert data["content"] == base64.b64encode(b"hello logs").decode()
-    assert data["encoding"] == "base64"
+    return handler, calls
+
+
+ARGS = {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "f"}
+
+
+async def _read_all(client, tool: str) -> bytes:
+    """Read a file by advancing the range from content_range, as an agent would."""
+    content, range_header = b"", None
+    while True:
+        result = await client.call_tool(tool, {**ARGS, "range_header": range_header})
+        data = _download_result(result)
+        # Claude Code's limit; heavy JSON escaping can take text past MAX_RESULT_CHARS.
+        assert len(json.dumps(data, ensure_ascii=False)) <= 50_000
+        decode = base64.b64decode if data["encoding"] == "base64" else str.encode
+        content += decode(data["content"])
+        end, total = map(int, re.match(r"bytes \d+-(\d+)/(\d+)", data["content_range"]).groups())
+        if end + 1 >= total:
+            return content
+        range_header = f"bytes={end + 1}-{end + CHUNK_BYTES}"
+
+
+async def test_download_log_returns_text_and_the_servers_content_range():
+    handler, calls = _file_server(b"hello logs")
+
+    async with Client(_server(handler)) as client:
+        result = await client.call_tool("download_task_run_log", ARGS)
+
+    assert _download_result(result) == {
+        "filename": "f",
+        "content": "hello logs",
+        "encoding": "utf-8",
+        "size_bytes": 10,
+        "content_range": "bytes 0-9/10",
+    }
     url, range_header = calls[0]
-    assert url.endswith(
-        "/api/engine/public/pipeline_runs/pr/task_runs/tr/logs/download?filename=run.log"
-    )
-    assert range_header == "bytes=-10"
+    assert url.endswith("/api/engine/public/pipeline_runs/pr/task_runs/tr/logs/download?filename=f")
+    assert range_header == f"bytes=0-{CHUNK_BYTES - 1}"
+    [block] = result.content
+    assert "hello logs" not in block.text
 
 
 async def test_download_tools_advertise_an_object_output_schema():
@@ -87,85 +124,111 @@ async def test_download_tools_advertise_an_object_output_schema():
             "size_bytes",
             "content_range",
         }
-        assert set(schema["required"]) == {"filename", "content", "encoding", "size_bytes"}
+
+
+async def test_download_artifact_forwards_range_and_returns_binary_as_base64():
+    data = bytes(range(255, -1, -1))  # starts with bytes that are never UTF-8
+    handler, calls = _file_server(data)
+
+    async with Client(_server(handler)) as client:
+        result = await client.call_tool(
+            "download_task_run_artifact", {**ARGS, "range_header": "bytes=2-5"}
+        )
+
+    out = _download_result(result)
+    assert calls[0][0].endswith("/task_runs/tr/artifacts/download?filename=f")
+    assert calls[0][1] == "bytes=2-5"
+    assert base64.b64decode(out["content"]) == data[2:6]
+    assert out["encoding"] == "base64"
+    assert out["content_range"] == "bytes 2-5/256"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        ("line é ✓ 🚀\n" * 20_000).encode(),
+        (("x" * (CHUNK_BYTES - 1) + "🚀\n") * 5).encode(),  # a character on every boundary
+        ('\x1b[32mOK\x1b[0m\t"done"\n' * 10_000).encode(),  # heavy JSON escaping
+        bytes(range(256)) * 400,  # binary
+    ],
+)
+async def test_download_reads_a_whole_file_exactly_by_advancing_the_range(data):
+    async with Client(_server(_file_server(data)[0])) as client:
+        assert await _read_all(client, "download_task_run_log") == data
+
+
+async def test_download_max_bytes_allows_a_bulk_read():
+    data = b"x" * (2 * 1024 * 1024)
+    async with Client(_server(_file_server(data)[0])) as client:
+        result = await client.call_tool(
+            "download_task_run_artifact", {**ARGS, "max_bytes": MAX_DOWNLOAD_BYTES}
+        )
+
+    assert _download_result(result)["size_bytes"] == len(data)
+
+
+async def test_download_refuses_a_response_that_ignores_the_range():
+    handler, _ = _file_server(b"x" * 10, honour_range=False)
+    async with Client(_server(handler)) as client:
+        with pytest.raises(ToolError, match="ignored the requested range"):
+            await client.call_tool("download_task_run_log", ARGS)
+
+
+@pytest.mark.parametrize(
+    ("range_header", "expected"),
+    [
+        ("bytes=-65536", f"bytes=-{CHUNK_BYTES}"),
+        ("bytes=100-", f"bytes=100-{100 + CHUNK_BYTES - 1}"),
+        ("bytes=100-200", "bytes=100-200"),
+        ("bytes=100-999999", f"bytes=100-{100 + CHUNK_BYTES - 1}"),
+    ],
+)
+async def test_download_narrows_a_range_to_max_bytes(range_header, expected):
+    handler, calls = _file_server(b"x" * 100_000)
+    async with Client(_server(handler)) as client:
+        await client.call_tool("download_task_run_log", {**ARGS, "range_header": range_header})
+
+    assert calls[0][1] == expected
+
+
+@pytest.mark.parametrize("range_header", ["bytes=0-1,5-99999", "bytes=-", "items=0-5"])
+async def test_download_refuses_a_range_it_cannot_narrow(range_header):
+    handler, calls = _file_server(b"x" * 100)
+    async with Client(_server(handler)) as client:
+        with pytest.raises(ToolError, match="one range"):
+            await client.call_tool("download_task_run_log", {**ARGS, "range_header": range_header})
+
+    assert calls == []
+
+
+@pytest.mark.parametrize("range_header", [None, "bytes=-25000"])
+async def test_download_empty_file_returns_empty_content_for_its_start_or_end(range_header):
+    async with Client(_server(_file_server(b"")[0])) as client:
+        result = await client.call_tool(
+            "download_task_run_log", {**ARGS, "range_header": range_header}
+        )
+
+    assert _download_result(result)["content"] == ""
+
+
+async def test_download_max_bytes_below_one_still_reads_a_byte():
+    handler, calls = _file_server(b"hello")
+    async with Client(_server(handler)) as client:
+        result = await client.call_tool("download_task_run_log", {**ARGS, "max_bytes": 0})
+
+    assert calls[0][1] == "bytes=0-0"
+    assert _download_result(result)["content"] == "h"
 
 
 @pytest.mark.parametrize("tool_name", DOWNLOAD_TOOLS)
 async def test_download_payload_is_structured_and_not_repeated_as_text(tool_name):
-    payload = b"x" * 1024
-    async with Client(_server(lambda request: httpx.Response(200, content=payload))) as client:
-        result = await client.call_tool(
-            tool_name, {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "out.bin"}
-        )
+    async with Client(_server(_file_server(b"x" * 1024)[0])) as client:
+        result = await client.call_tool(tool_name, ARGS)
 
-    encoded = base64.b64encode(payload).decode()
-    assert result.structured_content == {
-        "filename": "out.bin",
-        "content": encoded,
-        "encoding": "base64",
-        "size_bytes": len(payload),
-        "content_range": None,
-    }
-    assert result.data.content == encoded
+    assert result.structured_content["content"] == "x" * 1024
     [block] = result.content
-    assert "out.bin" in block.text
-    assert str(len(payload)) in block.text
-    assert encoded not in block.text
+    assert "x" * 100 not in block.text
     assert len(block.text) < 200
-
-
-async def test_download_artifact_hits_artifacts_path():
-    calls = []
-
-    def handler(request):
-        calls.append(str(request.url))
-        return httpx.Response(200, content=b"data")
-
-    async with Client(_server(handler)) as client:
-        result = await client.call_tool(
-            "download_task_run_artifact",
-            {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "manifest.json"},
-        )
-
-    assert _download_result(result)["content"] == base64.b64encode(b"data").decode()
-    assert calls[0].endswith("/task_runs/tr/artifacts/download?filename=manifest.json")
-
-
-async def test_download_over_cap_errors_with_range_guidance():
-    def handler(request):
-        return httpx.Response(200, content=b"x" * (MAX_DOWNLOAD_BYTES + 1))
-
-    async with Client(_server(handler)) as client:
-        with pytest.raises(ToolError, match="range_header"):
-            await client.call_tool(
-                "download_task_run_artifact",
-                {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "manifest.json"},
-            )
-
-
-async def test_download_artifact_forwards_range_and_returns_content_range():
-    calls = []
-
-    def handler(request):
-        calls.append(request.headers.get("Range"))
-        return httpx.Response(206, content=b"2345", headers={"Content-Range": "bytes 2-5/10"})
-
-    async with Client(_server(handler)) as client:
-        result = await client.call_tool(
-            "download_task_run_artifact",
-            {
-                "pipeline_run_id": "pr",
-                "task_run_id": "tr",
-                "filename": "manifest.json",
-                "range_header": "bytes=2-5",
-            },
-        )
-
-    data = _download_result(result)
-    assert calls[0] == "bytes=2-5"
-    assert base64.b64decode(data["content"]) == b"2345"
-    assert data["size_bytes"] == 4
-    assert data["content_range"] == "bytes 2-5/10"
 
 
 async def test_download_http_error_raises_tool_error():
@@ -174,27 +237,20 @@ async def test_download_http_error_raises_tool_error():
 
     async with Client(_server(handler)) as client:
         with pytest.raises(ToolError, match="HTTP 404"):
-            await client.call_tool(
-                "download_task_run_log",
-                {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "missing.log"},
-            )
+            await client.call_tool("download_task_run_log", ARGS)
 
 
-async def test_download_unsatisfiable_range_raises_tool_error_with_hint():
-    def handler(request):
-        return httpx.Response(416, content=b"")
+async def test_download_range_past_the_end_returns_nothing_through_the_error_hook():
+    os.environ["ORCHESTRA_API_KEY"] = "test-api-key"
+    client = build_http_client("https://example.com/api/engine")
+    client._transport = httpx.MockTransport(_file_server(b"short")[0])
+    server = FastMCP("test")
+    register_handwritten(server, client, "https://stage.getorchestra.io")
 
-    async with Client(_server(handler)) as client:
-        with pytest.raises(ToolError, match="not satisfiable"):
-            await client.call_tool(
-                "download_task_run_log",
-                {
-                    "pipeline_run_id": "pr",
-                    "task_run_id": "tr",
-                    "filename": "run.log",
-                    "range_header": "bytes=99999999-",
-                },
-            )
+    async with Client(server) as mcp:
+        result = await mcp.call_tool("download_task_run_log", {**ARGS, "range_header": "bytes=99-"})
+
+    assert _download_result(result)["content"] == ""
 
 
 # --- composite triage tools ---
@@ -747,7 +803,9 @@ ACCOUNT_ROUTES = {
     r"/pipeline_runs$": _page([{"id": "run-1", "pipelineId": "pipe-1"}]),
     r"/public/task_runs/[^/]+$": {"id": "tr-1", "pipelineRunId": "run-1", "taskName": "load"},
     r"/task_runs$": _page([{"id": "tr-1", "pipelineRunId": "run-1", "taskName": "load"}]),
-    r"/download$": lambda request: httpx.Response(200, content=b"data"),
+    r"/download$": lambda request: httpx.Response(
+        206, content=b"data", headers={"Content-Range": "bytes 0-3/4"}
+    ),
     r"/logs$": {"filenames": ["run.log"], "files": {}},
     r"/artifacts$": {"filenames": []},
     r"/pipelines/data$": {"pipeline": {}},

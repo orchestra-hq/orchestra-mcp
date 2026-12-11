@@ -14,38 +14,48 @@ from pydantic import UUID4, BaseModel, Field
 from orchestramcp.errors import OrchestraAPIError
 
 # Operations excluded from generation because they are served by the hand-written
-# tools below: binary downloads that need base64 wrapping, and an endpoint whose
-# upstream handler reads the raw request, so the spec declares no body for it.
+# tools below: chunked file downloads, and an endpoint whose upstream handler reads
+# the raw request, so the spec declares no body for it.
 HANDWRITTEN_OPERATION_IDS = (
     "download_task_run_log",
     "download_task_run_artifact",
     "validate_pipeline",
 )
 
+# Agents struggle with longer results; Claude Code, for one, saves them to a file.
+MAX_RESULT_CHARS = 40_000
+# Default bytes per download: room under MAX_RESULT_CHARS for base64 or JSON escaping.
+CHUNK_BYTES = 25_000
 # 3MiB raw is ~4MiB base64, sent once as structuredContent, under the ~6MB Lambda limit.
 MAX_DOWNLOAD_BYTES = 3 * 1024 * 1024
 
-_RANGE_EXAMPLE = f"bytes=0-{MAX_DOWNLOAD_BYTES - 1}"
-
 _DOWNLOAD_DESCRIPTION = (
-    "Download a task run {kind} file, returned base64-encoded.{note} At most "
-    f"{MAX_DOWNLOAD_BYTES // (1024 * 1024)}MiB of file content is returned per call; "
-    f"fetch larger files in chunks by passing range_header (e.g. '{_RANGE_EXAMPLE}') "
-    "and advancing the range each call."
+    "Download part of a task run {kind} file.{note} Returns up to max_bytes from the start, "
+    "or from the byte range in range_header (e.g. 'bytes=-25000' for the end). content_range "
+    "gives the bytes returned and the file size; past the end returns nothing. UTF-8 content comes back as text, "
+    "anything else base64-encoded."
 )
 
 
 class DownloadResult(BaseModel):
     filename: str
-    content: str = Field(description="Base64-encoded file bytes.")
-    encoding: Literal["base64"]
-    size_bytes: int = Field(description="Decoded byte count.")
+    content: str = Field(description="File bytes, encoded as encoding says.")
+    encoding: Literal["utf-8", "base64"]
+    size_bytes: int = Field(description="Byte count returned.")
     content_range: str | None = Field(
-        default=None, description="e.g. 'bytes 0-99/1000' for a ranged download; else null."
+        default=None, description="e.g. 'bytes 0-99/1000': the bytes returned and file size."
     )
 
 
 _DOWNLOAD_OUTPUT_SCHEMA = DownloadResult.model_json_schema()
+
+
+MaxBytes = Annotated[
+    int,
+    Field(
+        description=f"Most bytes to return, up to {MAX_DOWNLOAD_BYTES}; raise only to save a file."
+    ),
+]
 
 
 # Mirrors the header's description in the public spec, which the generated tools inherit.
@@ -192,8 +202,8 @@ def register_handwritten(
 ) -> None:
     """Register the tools that cannot be generated from the spec.
 
-    ``get_pipeline_run_lineage_url`` has no backing endpoint; the downloads return
-    binary content that is base64-encoded so it survives as JSON; ``validate_pipeline``
+    ``get_pipeline_run_lineage_url`` has no backing endpoint; the downloads read a
+    file in chunks an agent can take in line; ``validate_pipeline``
     posts a body the spec does not declare. The composite triage tools each join
     several endpoints, so no single operation describes them.
     """
@@ -247,42 +257,41 @@ def register_handwritten(
         return response.json()
 
     async def _download(
-        path: str, filename: str, range_header: str | None, account_id: UUID | None
+        path: str,
+        filename: str,
+        range_header: str | None,
+        max_bytes: int,
+        account_id: UUID | None,
     ) -> ToolResult:
-        headers = _account_headers(account_id)
-        if range_header:
-            headers["Range"] = range_header
-        async with client.stream(
-            "GET", path, params={"filename": filename}, headers=headers
-        ) as response:
-            if response.status_code >= 400:
-                await response.aread()
-                hint = (
-                    " The requested range is not satisfiable; check it against the file size."
-                    if response.status_code == 416
-                    else ""
-                )
-                raise ToolError(
-                    f"Download of {filename} failed with HTTP {response.status_code}.{hint}"
-                )
-            chunks: list[bytes] = []
-            received = 0
-            async for chunk in response.aiter_bytes():
-                received += len(chunk)
-                if received > MAX_DOWNLOAD_BYTES:
-                    raise ToolError(
-                        f"{filename} chunk exceeds the {MAX_DOWNLOAD_BYTES} bytes of file "
-                        f"content that can be returned per call. Request the file in chunks "
-                        f"with range_header, e.g. '{_RANGE_EXAMPLE}', then advance the range."
-                    )
-                chunks.append(chunk)
-        content = b"".join(chunks)
+        max_bytes = max(1, min(max_bytes, MAX_DOWNLOAD_BYTES))
+        byte_range = _clamp_range(range_header or "bytes=0-", max_bytes)
+        headers = {**_account_headers(account_id), "Range": byte_range}
+        content, content_range = b"", None
+        try:
+            async with client.stream(
+                "GET", path, params={"filename": filename}, headers=headers
+            ) as response:
+                if response.status_code >= 400:  # clients without the error hook
+                    await response.aread()
+                    raise OrchestraAPIError(response.status_code, f"HTTP {response.status_code}")
+                content_range = response.headers.get("content-range")
+                # Without a range the body could be the whole file, from the wrong offset.
+                if response.status_code != 206 or not content_range:
+                    raise ToolError(f"The server ignored the requested range for {filename}.")
+                content = await response.aread()
+        except OrchestraAPIError as exc:
+            if exc.status_code != 416:  # 416: nothing there, e.g. past the end or an empty file
+                raise ToolError(f"Download of {filename} failed: {exc}.") from exc
+        try:
+            encoded, encoding = content.decode(), "utf-8"
+        except UnicodeDecodeError:  # binary, or a character cut at the range's edge
+            encoded, encoding = base64.b64encode(content).decode(), "base64"
         result = DownloadResult(
             filename=filename,
-            content=base64.b64encode(content).decode("utf-8"),
-            encoding="base64",
+            content=encoded,
+            encoding=encoding,
             size_bytes=len(content),
-            content_range=response.headers.get("content-range"),
+            content_range=content_range,
         )
         # Empty text content would make FastMCP copy the whole payload into it.
         return ToolResult(
@@ -305,10 +314,11 @@ def register_handwritten(
         task_run_id: str,
         filename: str,
         range_header: str | None = None,
+        max_bytes: MaxBytes = CHUNK_BYTES,
         account_id: AccountId = None,
     ) -> ToolResult:
         path = f"/public/pipeline_runs/{pipeline_run_id}/task_runs/{task_run_id}/logs/download"
-        return await _download(path, filename, range_header, account_id=account_id)
+        return await _download(path, filename, range_header, max_bytes, account_id=account_id)
 
     @server.tool(
         description=_DOWNLOAD_DESCRIPTION.format(
@@ -322,10 +332,25 @@ def register_handwritten(
         task_run_id: str,
         filename: str,
         range_header: str | None = None,
+        max_bytes: MaxBytes = CHUNK_BYTES,
         account_id: AccountId = None,
     ) -> ToolResult:
         path = f"/public/pipeline_runs/{pipeline_run_id}/task_runs/{task_run_id}/artifacts/download"
-        return await _download(path, filename, range_header, account_id=account_id)
+        return await _download(path, filename, range_header, max_bytes, account_id=account_id)
+
+
+def _clamp_range(byte_range: str, max_bytes: int) -> str:
+    """Narrow one 'bytes=' range to at most max_bytes, e.g. with max_bytes=25000:
+    bytes=-65536 -> bytes=-25000, bytes=100- -> bytes=100-25099, bytes=0-99 unchanged."""
+    unit, _, spec = byte_range.strip().partition("=")
+    start, dash, end = spec.partition("-")
+    if unit != "bytes" or not dash or not (start + end).isdecimal():
+        # Anything else could return more than max_bytes.
+        raise ToolError(f"range_header must be one range like 'bytes=0-99', not {byte_range!r}.")
+    if not start:  # 'bytes=-N' is the last N bytes
+        return f"bytes=-{min(int(end), max_bytes)}"
+    last_allowed = int(start) + max_bytes - 1
+    return f"bytes={start}-{min(int(end or last_allowed), last_allowed)}"
 
 
 def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: str) -> None:
