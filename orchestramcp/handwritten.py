@@ -1,6 +1,10 @@
+import asyncio
 import base64
+import math
 import statistics
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -84,6 +88,19 @@ MAX_ARTIFACT_NAMES = 50
 MAX_PARAMETER_CHARS = 2 * 1024
 LOG_TAIL_BYTES = 8 * 1024
 
+# profile_run caps. A large dbt run is thousands of operations; fetching is bounded
+# so the call finishes inside the Lambda deadline and the response stays small.
+OPERATIONS_PAGE_SIZE = 100
+OPERATION_FETCH_CONCURRENCY = 4
+MAX_OPERATIONS_PER_TASK_RUN = 3000
+MAX_OPERATION_PROFILES = 3
+MAX_RUN_TASK_RUNS = 200
+MAX_TASK_HISTORY = 1000
+DEFAULT_PROFILE_TOP = 10
+MAX_PROFILE_TOP = 50
+MAX_CRITICAL_PATH_NODES = 30
+MAX_PROBLEM_MESSAGE_CHARS = 500
+
 
 def _lineage_url(ui_base_url: str, pipeline_run_id: str) -> str:
     return f"{ui_base_url}/pipeline-runs/{pipeline_run_id}/lineage"
@@ -155,6 +172,138 @@ def _task_digest(task_run: dict) -> dict:
             "platformLink": task_run.get("platformLink"),
             "attemptNumber": task_run.get("attemptNumber"),
             "anomalies": _anomalies(task_run),
+        }
+    )
+
+
+def _span_seconds(rows: list[dict]) -> int | None:
+    """Wall clock from the earliest start to the latest completion across rows."""
+    try:
+        starts = [datetime.fromisoformat(r["startedAt"]) for r in rows if r.get("startedAt")]
+        ends = [datetime.fromisoformat(r["completedAt"]) for r in rows if r.get("completedAt")]
+    except (TypeError, ValueError):
+        return None
+    if not starts or not ends:
+        return None
+    return round((max(ends) - min(starts)).total_seconds())
+
+
+def _critical_path(
+    durations: dict[str, float], depends_on: dict[str, list[str]]
+) -> tuple[list[str], dict[str, float], dict[str, int]]:
+    """The longest duration-weighted chain through a DAG, each node's slack, and fan-out.
+
+    Slack is how much a node could grow before it lengthens the run; zero on the
+    critical path. Dependencies on nodes outside ``durations`` are ignored, so a
+    truncated or partial node set still profiles. A cycle yields no path.
+    """
+    graph = {n: [d for d in depends_on.get(n, ()) if d in durations] for n in durations}
+    try:
+        order = list(TopologicalSorter(graph).static_order())
+    except CycleError:
+        return [], {}, {}
+    finish: dict[str, float] = {}
+    previous: dict[str, str | None] = {}
+    for node in order:
+        before = max(graph[node], key=finish.__getitem__, default=None)
+        finish[node] = durations[node] + (finish[before] if before is not None else 0)
+        previous[node] = before
+    end = max(finish, key=finish.__getitem__, default=None)
+    path = []
+    while end is not None:
+        path.append(end)
+        end = previous[end]
+    path.reverse()
+
+    total = finish[path[-1]] if path else 0
+    children: dict[str, list[str]] = defaultdict(list)
+    for node, parents in graph.items():
+        for parent in parents:
+            children[parent].append(node)
+    latest: dict[str, float] = {}
+    for node in reversed(order):
+        latest[node] = min((latest[c] - durations[c] for c in children[node]), default=total)
+    slack = {node: round(latest[node] - finish[node], 1) for node in order}
+    fan_out = {node: len(children[node]) for node in order}
+    return path, slack, fan_out
+
+
+def _profile(rows: list[dict], top: int) -> dict:
+    """Where the time went across rows sharing one DAG: tasks of a run, or operations.
+
+    Each row has ``id``, ``seconds`` and ``dependsOn`` plus display fields. Comparing
+    criticalPathSeconds to wallClockSeconds separates a DAG-bound run (they match) from
+    one waiting on threads or slots (wall clock well above the critical path).
+    """
+    durations = {row["id"]: row.get("seconds") or 0 for row in rows}
+    path, slack, fan_out = _critical_path(
+        durations, {row["id"]: row.get("dependsOn") or [] for row in rows}
+    )
+    path_seconds = round(sum(durations[n] for n in path), 1)
+    if not path_seconds:
+        # Untimed rows (e.g. dbt-project-evaluator checks) make a path of zeros.
+        path = []
+    on_path = set(path)
+    wall_clock = _span_seconds(rows)
+    summed = round(sum(durations.values()), 1)
+
+    def display(row: dict) -> dict:
+        shown = {k: v for k, v in row.items() if k not in ("dependsOn", "startedAt", "completedAt")}
+        return _compact(
+            {
+                **shown,
+                "onCriticalPath": row["id"] in on_path,
+                "slackSeconds": slack.get(row["id"]),
+                "downstreamCount": fan_out.get(row["id"]),
+            }
+        )
+
+    by_id = {row["id"]: row for row in rows}
+    timed = [row for row in rows if row.get("seconds")]
+    slowest = sorted(timed, key=lambda row: row["seconds"], reverse=True)[:top]
+    return _compact(
+        {
+            "wallClockSeconds": wall_clock,
+            "summedSeconds": summed,
+            "averageConcurrency": round(summed / wall_clock, 2) if wall_clock else None,
+            "criticalPathSeconds": path_seconds if path else None,
+            "criticalPathLength": len(path) or None,
+            "criticalPath": [
+                _compact({k: by_id[n].get(k) for k in ("id", "name", "seconds")})
+                for n in path[:MAX_CRITICAL_PATH_NODES]
+            ],
+            "slowest": [display(row) for row in slowest],
+        }
+    )
+
+
+def _operation_row(operation: dict) -> dict:
+    """Keep what profiling needs; drops externalDetail, which holds whole compiled SQL."""
+    seconds = operation.get("operationDuration")
+    if seconds is None:
+        seconds = _duration_seconds(operation.get("startedAt"), operation.get("completedAt"))
+    return _compact(
+        {
+            "id": operation.get("id"),
+            "name": operation.get("operationName"),
+            "externalId": operation.get("externalId"),
+            "assetExternalId": operation.get("assetExternalId"),
+            "type": operation.get("operationType"),
+            "status": operation.get("operationStatus"),
+            # Every succeeded operation says just "Succeeded"; keep only the informative ones.
+            "message": (
+                operation.get("message")
+                if operation.get("operationStatus") != "SUCCEEDED"
+                else None
+            ),
+            "seconds": round(seconds, 1) if seconds is not None else None,
+            "rowsAffected": operation.get("rowsAffected"),
+            "credits": operation.get("credits"),
+            "creditsLabel": operation.get("creditsLabel"),
+            "anomalies": _anomalies(operation),
+            "dependsOn": operation.get("dependencies"),
+            "startedAt": operation.get("startedAt"),
+            "completedAt": operation.get("completedAt"),
         }
     )
 
@@ -648,6 +797,181 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
             "medianSucceededDurationSeconds": (
                 round(statistics.median(succeeded_durations)) if succeeded_durations else None
             ),
+        }
+
+    async def _operations(task_run: dict, account_id: UUID | None) -> tuple[list[dict], int]:
+        """A task run's operations, trimmed to profiling fields, pages fetched concurrently.
+
+        /operations serves the last 24 hours unless given a window, even when filtered
+        by task run, so the window is anchored on the task run's own start.
+        """
+        started = task_run.get("startedAt") or task_run.get("createdAt")
+        try:
+            time_from = datetime.fromisoformat(started) - timedelta(hours=1)
+        except (TypeError, ValueError):
+            time_from = datetime.now(tz=UTC) - timedelta(hours=MAX_WINDOW_HOURS - 1)
+        time_to = time_from + timedelta(hours=MAX_WINDOW_HOURS) - timedelta(seconds=1)
+        params = {
+            "task_run_id": task_run["id"],
+            "time_from": time_from.isoformat(),
+            "time_to": time_to.isoformat(),
+            "page_size": OPERATIONS_PAGE_SIZE,
+        }
+        semaphore = asyncio.Semaphore(OPERATION_FETCH_CONCURRENCY)
+
+        async def page(number: int) -> tuple[list[dict], int]:
+            async with semaphore:
+                payload = await _get("/public/operations", account_id, {**params, "page": number})
+            # Trimmed as each page lands, so whole compiled SQL is never held for a run.
+            return [_operation_row(op) for op in payload.get("results") or []], payload.get(
+                "total"
+            ) or 0
+
+        rows, total = await page(1)
+        pages = math.ceil(min(total, MAX_OPERATIONS_PER_TASK_RUN) / OPERATIONS_PAGE_SIZE)
+        for batch, _ in await asyncio.gather(*(page(n) for n in range(2, pages + 1))):
+            rows.extend(batch)
+        return rows, total
+
+    @server.tool(
+        description=(
+            "Start here for 'why was this run slow', 'slowest dbt models', 'where is the "
+            "bottleneck' or 'where does the time go'. Profiles one pipeline run: each task's "
+            "duration against its 7-day median, the critical path through the task DAG, and "
+            "wall clock vs summed time (concurrency). Then, for the longest critical-path tasks "
+            "(or task_run_id), the same over their operations (dbt models, tests, sources, "
+            "syncs, refreshes): slowest operations with slack, downstream count, rows, credits "
+            "and anomalies, the operation-level critical path, time by operation type, and "
+            "failed or warning operations (tests, checks). A wall clock well above criticalPathSeconds means time "
+            "lost waiting on threads or slots, not on slow nodes. Compiled SQL is not returned; "
+            "use list_operations with task_run_id and external_id for one operation's SQL."
+        ),
+        annotations=ToolAnnotations(title="Profile Run", readOnlyHint=True),
+    )
+    async def profile_run(
+        pipeline_run_id: str,
+        task_run_id: str | None = None,
+        top: int = DEFAULT_PROFILE_TOP,
+        account_id: AccountId = None,
+    ) -> dict:
+        top = max(1, min(top, MAX_PROFILE_TOP))
+        task_runs, task_run_total = await _paged(
+            f"/public/pipeline_runs/{pipeline_run_id}/task_runs",
+            {"include_superseded": "false"},
+            RUN_TASK_RUNS_PAGE_SIZE,
+            MAX_RUN_TASK_RUNS,
+            account_id=account_id,
+        )
+        if not task_runs:
+            raise ToolError(f"No task runs found for pipeline run {pipeline_run_id}.")
+
+        time_from, time_to, _ = _window(MAX_WINDOW_HOURS)
+        history, _ = await _paged(
+            "/public/task_runs",
+            {
+                "pipeline_ids": task_runs[0].get("pipelineId"),
+                "status": "SUCCEEDED",
+                "time_from": time_from,
+                "time_to": time_to,
+                "include_superseded": "false",
+            },
+            RUNS_PAGE_SIZE,
+            MAX_TASK_HISTORY,
+            account_id=account_id,
+        )
+        past: dict[str, list[int]] = defaultdict(list)
+        for past_run in history:
+            seconds = _duration_seconds(past_run.get("startedAt"), past_run.get("completedAt"))
+            if seconds is not None:
+                past[past_run.get("taskId")].append(seconds)
+
+        task_rows = [
+            _compact(
+                {
+                    "id": run.get("taskId") or run.get("id"),
+                    "name": run.get("taskName"),
+                    "taskRunId": run.get("id"),
+                    "integration": run.get("integration"),
+                    "status": run.get("status"),
+                    "seconds": _duration_seconds(run.get("startedAt"), run.get("completedAt")),
+                    "medianSeconds": (
+                        round(statistics.median(past[run.get("taskId")]))
+                        if past[run.get("taskId")]
+                        else None
+                    ),
+                    "anomalies": _anomalies(run),
+                    "dependsOn": run.get("dependsOn"),
+                    "startedAt": run.get("startedAt"),
+                    "completedAt": run.get("completedAt"),
+                }
+            )
+            for run in task_runs
+        ]
+        tasks = _profile(task_rows, top)
+
+        if task_run_id:
+            targets = [run for run in task_runs if run.get("id") == task_run_id] or [
+                await _get(f"/public/task_runs/{task_run_id}", account_id=account_id)
+            ]
+        else:
+            runs_by_task = {run.get("taskId"): run for run in task_runs}
+            on_path = [runs_by_task[node["id"]] for node in tasks.get("criticalPath", [])]
+            targets = sorted(
+                on_path,
+                key=lambda run: (
+                    _duration_seconds(run.get("startedAt"), run.get("completedAt")) or 0
+                ),
+                reverse=True,
+            )[:MAX_OPERATION_PROFILES]
+
+        operation_profiles = []
+        for target in targets:
+            rows, total = await _operations(target, account_id)
+            if not rows:
+                continue
+            by_type: dict[str, dict] = defaultdict(lambda: {"count": 0, "seconds": 0.0})
+            for row in rows:
+                by_type[row.get("type", "UNKNOWN")]["count"] += 1
+                by_type[row.get("type", "UNKNOWN")]["seconds"] += row.get("seconds") or 0
+            # Any type, not just tests: checks such as dbt-project-evaluator's report
+            # their findings as warning operations of type UNKNOWN.
+            problems = [
+                _compact(
+                    {
+                        k: _bound_strings(row.get(k), MAX_PROBLEM_MESSAGE_CHARS)
+                        for k in ("name", "externalId", "type", "status", "message")
+                    }
+                )
+                for row in rows
+                if row.get("status") in ("FAILED", "WARNING")
+            ]
+            operation_profiles.append(
+                {
+                    "taskRunId": target.get("id"),
+                    "task": target.get("taskName"),
+                    "integration": target.get("integration"),
+                    "operationCount": total,
+                    "truncated": total > len(rows),
+                    "secondsByType": {
+                        kind: {"count": agg["count"], "seconds": round(agg["seconds"], 1)}
+                        for kind, agg in sorted(
+                            by_type.items(), key=lambda item: item[1]["seconds"], reverse=True
+                        )
+                    },
+                    **_profile(rows, top),
+                    "problemCount": len(problems),
+                    "problems": problems[:top],
+                }
+            )
+
+        return {
+            "pipelineRunId": pipeline_run_id,
+            "pipelineId": task_runs[0].get("pipelineId"),
+            "lineageUrl": _lineage_url(ui_base_url, pipeline_run_id),
+            "taskRunCount": task_run_total,
+            "tasksTruncated": task_run_total > len(task_runs),
+            "tasks": tasks,
+            "operations": operation_profiles,
         }
 
 

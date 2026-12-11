@@ -17,7 +17,9 @@ from orchestramcp.handwritten import (
     MAX_SIBLING_TASK_RUNS,
     MAX_WINDOW_HOURS,
     RUN_TASK_RUNS_PAGE_SIZE,
+    _critical_path,
     _duration_seconds,
+    _profile,
     register_handwritten,
 )
 
@@ -743,7 +745,18 @@ ACCOUNT_ID = "3f2504e0-4f89-41d3-9a0c-0305e82c3302"
 # Every request each tool can make, so the calls below reach every call site.
 ACCOUNT_ROUTES = {
     r"/environments$": [{"environmentId": "env-1", "name": "Production"}],
+    r"/pipeline_runs/run-p/task_runs$": _page(
+        [
+            {
+                "id": "tr-p",
+                "taskId": "load",
+                "pipelineId": "pipe-1",
+                "startedAt": "2026-12-05T05:00:00",
+            }
+        ]
+    ),
     r"/pipeline_runs/[^/]+/task_runs$": _page([]),
+    r"/operations$": _page([{"id": "op-1", "operationDuration": 1}]),
     r"/pipeline_runs$": _page([{"id": "run-1", "pipelineId": "pipe-1"}]),
     r"/public/task_runs/[^/]+$": {"id": "tr-1", "pipelineRunId": "run-1", "taskName": "load"},
     r"/task_runs$": _page([{"id": "tr-1", "pipelineRunId": "run-1", "taskName": "load"}]),
@@ -768,6 +781,7 @@ ACCOUNT_TOOL_CALLS = {
     },
     "validate_pipeline": {"pipeline_definition": {"version": "v1", "name": "demo"}},
     "get_workspace_git_connection": {},
+    "profile_run": {"pipeline_run_id": "run-p"},
 }
 
 # Hand-written tools that never call the Orchestra API, so have no account to select.
@@ -850,3 +864,144 @@ async def test_git_connection_keeps_connected_when_unlinked():
         result = await client.call_tool("get_workspace_git_connection", {})
 
     assert result.structured_content == {"connected": False}
+
+
+def test_critical_path_follows_the_longest_chain_and_reports_slack():
+    durations = {"a": 5, "b": 10, "c": 2, "d": 1}
+    depends_on = {"b": ["a"], "c": ["a"], "d": ["b", "c", "outside_the_set"]}
+
+    path, slack, fan_out = _critical_path(durations, depends_on)
+
+    assert path == ["a", "b", "d"]
+    assert slack == {"a": 0, "b": 0, "c": 8, "d": 0}
+    assert fan_out["a"] == 2
+
+
+def test_critical_path_gives_up_on_a_cycle():
+    assert _critical_path({"a": 1, "b": 1}, {"a": ["b"], "b": ["a"]}) == ([], {}, {})
+
+
+def _task_run(task_id, seconds, depends_on=(), start="2026-12-05T05:00:00+00:00"):
+    started = datetime.fromisoformat(start)
+    return {
+        "id": f"tr-{task_id}",
+        "pipelineId": "pipe-1",
+        "pipelineRunId": "run-1",
+        "taskId": task_id,
+        "taskName": task_id,
+        "integration": "DBT_CORE" if task_id == "dbt" else "FIVETRAN",
+        "status": "SUCCEEDED",
+        "startedAt": started.isoformat(),
+        "completedAt": (started + timedelta(seconds=seconds)).isoformat(),
+        "dependsOn": list(depends_on),
+    }
+
+
+def _operation(op_id, seconds, depends_on=(), op_type="MATERIALISATION", status="SUCCEEDED"):
+    return {
+        "id": op_id,
+        "operationName": op_id,
+        "externalId": f"model.proj.{op_id}",
+        "operationType": op_type,
+        "operationStatus": status,
+        "message": "Succeeded" if status == "SUCCEEDED" else "Got 3 results",
+        "externalDetail": "select * from a_very_long_compiled_query",
+        "operationDuration": seconds,
+        "startedAt": "2026-12-05T05:10:00+00:00",
+        "completedAt": "2026-12-05T05:20:00+00:00",
+        "dependencies": list(depends_on),
+    }
+
+
+async def test_profile_run_profiles_tasks_and_the_critical_path_tasks_operations():
+    server, requests = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page(
+                [
+                    _task_run("ingest", 600),
+                    _task_run("dbt", 1200, ["ingest"], start="2026-12-05T05:10:00+00:00"),
+                    _task_run("side", 60),
+                ]
+            ),
+            r"/task_runs$": _page([_task_run("dbt", 900), _task_run("dbt", 1000)]),
+            r"/operations$": lambda request: (
+                _page(
+                    [
+                        _operation("stg", 100),
+                        _operation("fct", 500, ["stg"]),
+                        _operation("dim", 50, ["stg"]),
+                        _operation("t_fct", 1, ["fct"], "TEST", "FAILED"),
+                    ]
+                )
+                if request.url.params["task_run_id"] == "tr-dbt"
+                else _page([])
+            ),
+        }
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    data = result.data
+    tasks = data["tasks"]
+    assert [node["id"] for node in tasks["criticalPath"]] == ["ingest", "dbt"]
+    assert tasks["criticalPathSeconds"] == 1800
+    assert tasks["wallClockSeconds"] == 1800
+    dbt = next(row for row in tasks["slowest"] if row["id"] == "dbt")
+    assert dbt["medianSeconds"] == 950
+    assert dbt["onCriticalPath"] is True
+
+    # Only tasks with operations are profiled; ingest returned none.
+    [profile] = data["operations"]
+    assert profile["task"] == "dbt"
+    assert [node["id"] for node in profile["criticalPath"]] == ["stg", "fct", "t_fct"]
+    dim = next(row for row in profile["slowest"] if row["id"] == "dim")
+    assert dim["slackSeconds"] == 451
+    assert profile["problems"] == [
+        {
+            "name": "t_fct",
+            "externalId": "model.proj.t_fct",
+            "type": "TEST",
+            "status": "FAILED",
+            "message": "Got 3 results",
+        }
+    ]
+    assert "a_very_long_compiled_query" not in str(data)
+
+    # The operations window is anchored on the task run, not the API's last-24h default.
+    [params] = [p for p in _params(requests, r"/operations$") if p["task_run_id"] == "tr-dbt"]
+    assert params["time_from"].startswith("2026-12-05T04:10")
+
+
+async def test_profile_run_fetches_operation_pages_up_to_the_total():
+    pages_asked = []
+
+    def operations(request):
+        page = int(request.url.params["page"])
+        pages_asked.append(page)
+        return _page([_operation(f"op-{page}", page)], total=250, page=page)
+
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([_task_run("dbt", 60)]),
+            r"/task_runs$": _page([]),
+            r"/operations$": operations,
+        }
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    assert sorted(pages_asked) == [1, 2, 3]
+    assert result.data["operations"][0]["operationCount"] == 250
+    assert result.data["operations"][0]["truncated"] is True
+
+
+def test_profile_of_untimed_rows_has_no_critical_path_or_slowest():
+    # dbt-project-evaluator checks report no durations.
+    rows = [{"id": "c1", "name": "fct_too_many_joins"}, {"id": "c2", "dependsOn": ["c1"]}]
+
+    profile = _profile(rows, top=10)
+
+    assert "criticalPath" not in profile
+    assert "slowest" not in profile

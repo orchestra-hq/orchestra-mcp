@@ -25,6 +25,7 @@ When investigating failures or a pipeline, start with the composite tools; each 
 - whats_broken: what is failing or warning in an account or environment, joined to the failed task runs.
 - diagnose(task_run_id): why one task run failed: its messages, parameters, upstream statuses, log tail and artifact names.
 - pipeline_context(pipeline_id_or_alias): a pipeline's definition, integrations and recent runs, before editing or reasoning about it.
+- profile_run(pipeline_run_id): why a run was slow: task and operation (e.g. dbt model) durations, critical path and bottlenecks.
 Use the list and get tools only for detail these do not return."""
 
 

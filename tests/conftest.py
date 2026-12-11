@@ -79,6 +79,7 @@ EXPECTED_TOOLS = {
     "mute_incident",
     "pause_pipeline",
     "pipeline_context",
+    "profile_run",
     "get_workspace_git_connection",
     "reorder_monitors",
     "send_agent_session_message",

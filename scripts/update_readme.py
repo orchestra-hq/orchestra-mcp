@@ -71,6 +71,11 @@ HANDWRITTEN_ROWS = (
         "Triage",
     ),
     (
+        "profile_run",
+        "Why a pipeline run was slow: task durations against their 7-day median, then the slowest operations (e.g. dbt models), critical path and bottlenecks of the longest tasks.",
+        "Triage",
+    ),
+    (
         "get_workspace_git_connection",
         "The workspace-level Git connection (not integration-task Git credentials): whether a provider is linked, which one, and the org or instance that identifies it.",
         "Accounts",
