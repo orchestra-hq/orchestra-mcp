@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import re
 from datetime import datetime, timedelta
@@ -10,10 +11,12 @@ from fastmcp.exceptions import ToolError
 
 from orchestramcp.client import build_http_client
 from orchestramcp.handwritten import (
+    CHUNK_BYTES,
     LOG_TAIL_BYTES,
     MAX_ARTIFACT_NAMES,
     MAX_DOWNLOAD_BYTES,
     MAX_FAILED_TASKS_PER_RUN,
+    MAX_RESULT_CHARS,
     MAX_SIBLING_TASK_RUNS,
     MAX_WINDOW_HOURS,
     RUN_TASK_RUNS_PAGE_SIZE,
@@ -45,7 +48,7 @@ async def test_lineage_url_uses_ui_base():
     assert result.data == "https://stage.getorchestra.io/pipeline-runs/r1/lineage"
 
 
-async def test_download_log_base64_encodes_with_range():
+async def test_download_log_returns_text_with_range():
     calls = []
 
     def handler(request):
@@ -64,8 +67,8 @@ async def test_download_log_base64_encodes_with_range():
         )
 
     data = _download_result(result)
-    assert data["content"] == base64.b64encode(b"hello logs").decode()
-    assert data["encoding"] == "base64"
+    assert data["content"] == "hello logs"
+    assert data["encoding"] == "utf-8"
     url, range_header = calls[0]
     assert url.endswith(
         "/api/engine/public/pipeline_runs/pr/task_runs/tr/logs/download?filename=run.log"
@@ -92,7 +95,7 @@ async def test_download_tools_advertise_an_object_output_schema():
 
 @pytest.mark.parametrize("tool_name", DOWNLOAD_TOOLS)
 async def test_download_payload_is_structured_and_not_repeated_as_text(tool_name):
-    payload = b"x" * 1024
+    payload = b"\xff" * 1024
     async with Client(_server(lambda request: httpx.Response(200, content=payload))) as client:
         result = await client.call_tool(
             tool_name, {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "out.bin"}
@@ -104,7 +107,7 @@ async def test_download_payload_is_structured_and_not_repeated_as_text(tool_name
         "content": encoded,
         "encoding": "base64",
         "size_bytes": len(payload),
-        "content_range": None,
+        "content_range": "bytes 0-1023/1024",
     }
     assert result.data.content == encoded
     [block] = result.content
@@ -127,20 +130,23 @@ async def test_download_artifact_hits_artifacts_path():
             {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "manifest.json"},
         )
 
-    assert _download_result(result)["content"] == base64.b64encode(b"data").decode()
+    assert _download_result(result)["content"] == "data"
     assert calls[0].endswith("/task_runs/tr/artifacts/download?filename=manifest.json")
 
 
-async def test_download_over_cap_errors_with_range_guidance():
+async def test_download_returns_at_most_max_bytes_and_says_how_much_is_left():
     def handler(request):
-        return httpx.Response(200, content=b"x" * (MAX_DOWNLOAD_BYTES + 1))
+        return httpx.Response(200, content=b"x" * (CHUNK_BYTES * 2))
 
     async with Client(_server(handler)) as client:
-        with pytest.raises(ToolError, match="range_header"):
-            await client.call_tool(
-                "download_task_run_artifact",
-                {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "manifest.json"},
-            )
+        result = await client.call_tool(
+            "download_task_run_artifact",
+            {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "manifest.json"},
+        )
+
+    data = _download_result(result)
+    assert data["size_bytes"] == CHUNK_BYTES
+    assert data["content_range"] == f"bytes 0-{CHUNK_BYTES - 1}/{CHUNK_BYTES * 2}"
 
 
 async def test_download_artifact_forwards_range_and_returns_content_range():
@@ -163,7 +169,7 @@ async def test_download_artifact_forwards_range_and_returns_content_range():
 
     data = _download_result(result)
     assert calls[0] == "bytes=2-5"
-    assert base64.b64decode(data["content"]) == b"2345"
+    assert data["content"] == "2345"
     assert data["size_bytes"] == 4
     assert data["content_range"] == "bytes 2-5/10"
 
@@ -193,6 +199,109 @@ async def test_download_unsatisfiable_range_raises_tool_error_with_hint():
                     "task_run_id": "tr",
                     "filename": "run.log",
                     "range_header": "bytes=99999999-",
+                },
+            )
+
+
+def _file_server(data: bytes):
+    """Serve ``data`` honouring Range the way the download endpoints do."""
+
+    def handler(request):
+        spec = request.headers.get("Range", "")
+        if not spec:
+            return httpx.Response(200, content=data)
+        first, last = spec.removeprefix("bytes=").split("-")
+        start = max(0, len(data) - int(last)) if first == "" else int(first)
+        end = len(data) - 1 if first == "" or not last else min(int(last), len(data) - 1)
+        return httpx.Response(
+            206,
+            content=data[start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(data)}"},
+        )
+
+    return handler
+
+
+async def _read_all(client, tool: str, range_header: str | None = None) -> bytes:
+    """Read on from ``range_header`` by advancing the range, as an agent would."""
+    content = b""
+    while True:
+        args = {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "f"}
+        result = await client.call_tool(tool, {**args, "range_header": range_header})
+        data = _download_result(result)
+        assert len(json.dumps(data, ensure_ascii=False)) <= MAX_RESULT_CHARS + 500
+        decode = base64.b64decode if data["encoding"] == "base64" else str.encode
+        content += decode(data["content"])
+        end, total = map(int, re.match(r"bytes \d+-(\d+)/(\d+)", data["content_range"]).groups())
+        if end + 1 >= total:
+            return content
+        range_header = f"bytes={end + 1}-{end + CHUNK_BYTES}"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        ("line é ✓ 🚀\n" * 20_000).encode(),
+        (("x" * (CHUNK_BYTES - 1) + "🚀\n") * 5).encode(),  # a character on every boundary
+        ('\x1b[32mOK\x1b[0m\t"done"\n' * 10_000).encode(),  # heavy JSON escaping
+        bytes(range(256)) * 400,  # binary
+    ],
+)
+async def test_download_reads_a_whole_file_by_advancing_the_range(data):
+    async with Client(_server(_file_server(data))) as client:
+        assert await _read_all(client, "download_task_run_log", "bytes=0-29999") == data
+
+
+async def test_download_tail_can_start_mid_character():
+    data = "é".encode() * 20_000
+    async with Client(_server(_file_server(data))) as client:
+        result = await client.call_tool(
+            "download_task_run_log",
+            {
+                "pipeline_run_id": "pr",
+                "task_run_id": "tr",
+                "filename": "f",
+                "range_header": "bytes=-101",
+            },
+        )
+
+    data_out = _download_result(result)
+    assert data_out["encoding"] == "utf-8"
+    assert data_out["content"] == "é" * 50
+
+
+async def test_download_max_bytes_allows_a_bulk_read():
+    data = b"x" * (2 * 1024 * 1024)
+    async with Client(_server(_file_server(data))) as client:
+        result = await client.call_tool(
+            "download_task_run_artifact",
+            {
+                "pipeline_run_id": "pr",
+                "task_run_id": "tr",
+                "filename": "f",
+                "max_bytes": MAX_DOWNLOAD_BYTES,
+            },
+        )
+
+    assert _download_result(result)["size_bytes"] == len(data)
+
+
+async def test_download_unsatisfiable_range_keeps_its_hint_through_the_error_hook():
+    os.environ["ORCHESTRA_API_KEY"] = "test-api-key"
+    client = build_http_client("https://example.com/api/engine")
+    client._transport = httpx.MockTransport(lambda request: httpx.Response(416, content=b""))
+    server = FastMCP("test")
+    register_handwritten(server, client, "https://stage.getorchestra.io")
+
+    async with Client(server) as mcp:
+        with pytest.raises(ToolError, match="not satisfiable"):
+            await mcp.call_tool(
+                "download_task_run_log",
+                {
+                    "pipeline_run_id": "pr",
+                    "task_run_id": "tr",
+                    "filename": "f",
+                    "range_header": "bytes=9-",
                 },
             )
 
