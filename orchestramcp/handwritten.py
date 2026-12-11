@@ -1,6 +1,4 @@
 import base64
-import json
-import re
 import statistics
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -26,18 +24,16 @@ HANDWRITTEN_OPERATION_IDS = (
 
 # Agents struggle with longer results; Claude Code, for one, saves them to a file.
 MAX_RESULT_CHARS = 40_000
-# Default bytes per download; binary is cut to 3/4 of this, so its base64 fits too.
-CHUNK_BYTES = MAX_RESULT_CHARS * 3 // 4
+# Default bytes per download: room under MAX_RESULT_CHARS for base64 or JSON escaping.
+CHUNK_BYTES = 25_000
 # 3MiB raw is ~4MiB base64, sent once as structuredContent, under the ~6MB Lambda limit.
 MAX_DOWNLOAD_BYTES = 3 * 1024 * 1024
 
 _DOWNLOAD_DESCRIPTION = (
-    "Download a task run {kind} file.{note} UTF-8 text comes back as-is, anything else "
-    f"base64-encoded. At most max_bytes ({CHUNK_BYTES} by default) are returned per call, "
-    "from the start unless range_header says otherwise (e.g. 'bytes=-30000' for the end, "
-    "where errors usually are). content_range gives the bytes returned and the file size; "
-    f"advance the range to read on. Raise max_bytes (up to {MAX_DOWNLOAD_BYTES}) only to "
-    "save a large file to disk."
+    "Download part of a task run {kind} file.{note} Returns up to max_bytes from the start, "
+    "or the byte range in range_header (e.g. 'bytes=-25000' for the end). content_range "
+    "gives the bytes returned and the file size. UTF-8 content comes back as text, "
+    "anything else base64-encoded."
 )
 
 
@@ -58,7 +54,7 @@ _DOWNLOAD_OUTPUT_SCHEMA = DownloadResult.model_json_schema()
 MaxBytes = Annotated[
     int,
     Field(
-        description=f"Most bytes to return; default {CHUNK_BYTES}, at most {MAX_DOWNLOAD_BYTES}."
+        description=f"Most bytes to return, up to {MAX_DOWNLOAD_BYTES}; raise only to save a file."
     ),
 ]
 
@@ -266,10 +262,12 @@ def register_handwritten(
         max_bytes: int,
         account_id: UUID | None,
     ) -> ToolResult:
-        max_bytes = max(4, min(max_bytes, MAX_DOWNLOAD_BYTES))
-        headers = _account_headers(account_id)
-        if range_header:
-            headers["Range"] = range_header
+        max_bytes = min(max_bytes, MAX_DOWNLOAD_BYTES)
+        headers = {
+            **_account_headers(account_id),
+            "Range": range_header or f"bytes=0-{max_bytes - 1}",
+        }
+        content, content_range = b"", None
         try:
             async with client.stream(
                 "GET", path, params={"filename": filename}, headers=headers
@@ -277,56 +275,36 @@ def register_handwritten(
                 if response.status_code >= 400:  # clients without the error hook
                     await response.aread()
                     raise OrchestraAPIError(response.status_code, f"HTTP {response.status_code}")
-                content = b""
-                async for content in response.aiter_bytes(chunk_size=max_bytes):
-                    break  # anything past max_bytes is read by a later range
+                content_range = response.headers.get("content-range")
+                async for chunk in response.aiter_bytes():
+                    content += chunk
+                    if len(content) > max_bytes:
+                        raise ToolError(
+                            f"{filename}: the range returns over {max_bytes} bytes; "
+                            "ask for a smaller range_header or raise max_bytes."
+                        )
         except OrchestraAPIError as exc:
-            hint = (
-                " The requested range is not satisfiable; check it against the file size."
-                if exc.status_code == 416
-                else ""
-            )
-            raise ToolError(f"Download of {filename} failed: {exc}.{hint}") from exc
-        served = re.fullmatch(
-            r"bytes (\d+)-\d+/(\d+|\*)", response.headers.get("content-range", "")
-        )
-        if range_header and not served:
-            raise ToolError(f"No single byte range served for {filename}; send one range.")
-        start, total = (int(served[1]), served[2]) if served else (0, None)
-        # A compressed body's length is not its decoded length.
-        if not total and response.headers.get("content-encoding", "identity") == "identity":
-            total = response.headers.get("content-length")
-        total = total or "*"
-
-        # A tail range can start mid-character.
-        lead = 0
-        if range_header and "=-" in range_header:
-            while lead < min(3, len(content)) and 0x80 <= content[lead] < 0xC0:
-                lead += 1
-        text = _utf8_prefix(content[lead:])
-        # JSON escaping can make text much longer than its bytes; trim until it fits.
-        budget = max(MAX_RESULT_CHARS, max_bytes)
-        while text and len(json.dumps(text[1], ensure_ascii=False)) > budget:
-            text = _utf8_prefix(text[0][: len(text[0]) * 9 // 10])
-        if text:
-            start += lead
-            body, encoded, encoding = *text, "utf-8"
-        else:
-            body = content[: max_bytes * 3 // 4]
-            encoded, encoding = base64.b64encode(body).decode(), "base64"
+            # An empty file satisfies no range, so the default read is not an error.
+            if exc.status_code != 416 or range_header:
+                hint = " The range is past the end of the file." if exc.status_code == 416 else ""
+                raise ToolError(f"Download of {filename} failed: {exc}.{hint}") from exc
+        try:
+            encoded, encoding = content.decode(), "utf-8"
+        except UnicodeDecodeError:  # binary, or a character cut at the range's edge
+            encoded, encoding = base64.b64encode(content).decode(), "base64"
         result = DownloadResult(
             filename=filename,
             content=encoded,
             encoding=encoding,
-            size_bytes=len(body),
-            content_range=f"bytes {start}-{start + len(body) - 1}/{total}" if body else None,
+            size_bytes=len(content),
+            content_range=content_range,
         )
         # Empty text content would make FastMCP copy the whole payload into it.
         return ToolResult(
             content=[
                 TextContent(
                     type="text",
-                    text=f"Downloaded {filename} ({len(body)} bytes) as structured content.",
+                    text=f"Downloaded {filename} ({len(content)} bytes) as structured content.",
                 )
             ],
             structured_content=result.model_dump(),
@@ -365,17 +343,6 @@ def register_handwritten(
     ) -> ToolResult:
         path = f"/public/pipeline_runs/{pipeline_run_id}/task_runs/{task_run_id}/artifacts/download"
         return await _download(path, filename, range_header, max_bytes, account_id=account_id)
-
-
-def _utf8_prefix(body: bytes) -> tuple[bytes, str] | None:
-    """Decode body, leaving up to 3 bytes of a character cut at its end for the next
-    chunk. None if it is not UTF-8 text."""
-    for end in range(len(body), max(len(body) - 4, 0), -1):
-        try:
-            return body[:end], body[:end].decode()
-        except UnicodeDecodeError:
-            pass
-    return None
 
 
 def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: str) -> None:
