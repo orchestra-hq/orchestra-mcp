@@ -1,4 +1,5 @@
 import base64
+import re
 import statistics
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -31,7 +32,7 @@ MAX_DOWNLOAD_BYTES = 3 * 1024 * 1024
 
 _DOWNLOAD_DESCRIPTION = (
     "Download part of a task run {kind} file.{note} Returns up to max_bytes from the start, "
-    "or the byte range in range_header (e.g. 'bytes=-25000' for the end). content_range "
+    "or from the byte range in range_header (e.g. 'bytes=-25000' for the end). content_range "
     "gives the bytes returned and the file size. UTF-8 content comes back as text, "
     "anything else base64-encoded."
 )
@@ -50,7 +51,6 @@ class DownloadResult(BaseModel):
 _DOWNLOAD_OUTPUT_SCHEMA = DownloadResult.model_json_schema()
 
 
-# Mirrors the header's description in the public spec, which the generated tools inherit.
 MaxBytes = Annotated[
     int,
     Field(
@@ -58,6 +58,8 @@ MaxBytes = Annotated[
     ),
 ]
 
+
+# Mirrors the header's description in the public spec, which the generated tools inherit.
 AccountId = Annotated[
     UUID4 | None,
     Field(
@@ -262,12 +264,10 @@ def register_handwritten(
         max_bytes: int,
         account_id: UUID | None,
     ) -> ToolResult:
-        max_bytes = min(max_bytes, MAX_DOWNLOAD_BYTES)
-        headers = {
-            **_account_headers(account_id),
-            "Range": range_header or f"bytes=0-{max_bytes - 1}",
-        }
-        content, content_range = b"", None
+        max_bytes = max(1, min(max_bytes, MAX_DOWNLOAD_BYTES))
+        byte_range = _clamp_range(range_header or "bytes=0-", max_bytes)
+        headers = {**_account_headers(account_id), "Range": byte_range}
+        content, content_range = bytearray(), None
         try:
             async with client.stream(
                 "GET", path, params={"filename": filename}, headers=headers
@@ -284,10 +284,11 @@ def register_handwritten(
                             "ask for a smaller range_header or raise max_bytes."
                         )
         except OrchestraAPIError as exc:
-            # An empty file satisfies no range, so the default read is not an error.
-            if exc.status_code != 416 or range_header:
+            # An empty file satisfies no range, so reading its start or end is not an error.
+            if exc.status_code != 416 or not re.fullmatch(r"bytes=0?-\d*", byte_range):
                 hint = " The range is past the end of the file." if exc.status_code == 416 else ""
                 raise ToolError(f"Download of {filename} failed: {exc}.{hint}") from exc
+        content = bytes(content)
         try:
             encoded, encoding = content.decode(), "utf-8"
         except UnicodeDecodeError:  # binary, or a character cut at the range's edge
@@ -343,6 +344,18 @@ def register_handwritten(
     ) -> ToolResult:
         path = f"/public/pipeline_runs/{pipeline_run_id}/task_runs/{task_run_id}/artifacts/download"
         return await _download(path, filename, range_header, max_bytes, account_id=account_id)
+
+
+def _clamp_range(byte_range: str, max_bytes: int) -> str:
+    """Narrow a single 'bytes=' range to at most max_bytes; anything else is sent as-is."""
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", byte_range.strip())
+    if not match or not any(match.groups()):
+        return byte_range
+    first, last = match.groups()
+    if not first:  # a suffix: the last N bytes
+        return f"bytes=-{min(int(last), max_bytes)}"
+    end = int(first) + max_bytes - 1
+    return f"bytes={first}-{min(int(last), end) if last else end}"
 
 
 def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: str) -> None:

@@ -175,11 +175,51 @@ async def test_download_refuses_a_range_over_max_bytes():
             await client.call_tool("download_task_run_log", ARGS)
 
 
-async def test_download_empty_file_returns_empty_content():
+@pytest.mark.parametrize(
+    ("range_header", "expected"),
+    [
+        ("bytes=-65536", f"bytes=-{CHUNK_BYTES}"),
+        ("bytes=100-", f"bytes=100-{100 + CHUNK_BYTES - 1}"),
+        ("bytes=100-200", "bytes=100-200"),
+        ("bytes=100-999999", f"bytes=100-{100 + CHUNK_BYTES - 1}"),
+    ],
+)
+async def test_download_narrows_a_range_to_max_bytes(range_header, expected):
+    handler, calls = _file_server(b"x" * 100_000)
+    async with Client(_server(handler)) as client:
+        await client.call_tool("download_task_run_log", {**ARGS, "range_header": range_header})
+
+    assert calls[0][1] == expected
+
+
+@pytest.mark.parametrize("range_header", [None, "bytes=-25000"])
+async def test_download_empty_file_returns_empty_content_for_its_start_or_end(range_header):
     async with Client(_server(_file_server(b"")[0])) as client:
-        result = await client.call_tool("download_task_run_log", ARGS)
+        result = await client.call_tool(
+            "download_task_run_log", {**ARGS, "range_header": range_header}
+        )
 
     assert _download_result(result)["content"] == ""
+
+
+async def test_download_max_bytes_below_one_still_reads_a_byte():
+    handler, calls = _file_server(b"hello")
+    async with Client(_server(handler)) as client:
+        result = await client.call_tool("download_task_run_log", {**ARGS, "max_bytes": 0})
+
+    assert calls[0][1] == "bytes=0-0"
+    assert _download_result(result)["content"] == "h"
+
+
+@pytest.mark.parametrize("tool_name", DOWNLOAD_TOOLS)
+async def test_download_payload_is_structured_and_not_repeated_as_text(tool_name):
+    async with Client(_server(_file_server(b"x" * 1024)[0])) as client:
+        result = await client.call_tool(tool_name, ARGS)
+
+    assert result.structured_content["content"] == "x" * 1024
+    [block] = result.content
+    assert "x" * 100 not in block.text
+    assert len(block.text) < 200
 
 
 async def test_download_http_error_raises_tool_error():
