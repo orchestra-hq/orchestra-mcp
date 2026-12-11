@@ -72,7 +72,7 @@ HANDWRITTEN_ROWS = (
     ),
     (
         "profile_run",
-        "Why a pipeline run was slow: task durations against their 7-day median, then the slowest operations (e.g. dbt models), critical path and bottlenecks of the longest tasks.",
+        "Why a pipeline run was slow: task durations against their median over the 7 days before the run, then the slowest operations (e.g. dbt models), critical path and bottlenecks of the longest tasks.",
         "Triage",
     ),
     (

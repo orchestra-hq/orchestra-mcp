@@ -101,6 +101,10 @@ MAX_PROFILE_TOP = 50
 MAX_CRITICAL_PATH_NODES = 30
 MAX_PROBLEM_MESSAGE_CHARS = 500
 
+# Task run statuses of a task not yet finished. A finished task can lack completedAt
+# (cancelled or crashed), so being unfinished is read from the status, not from that.
+IN_FLIGHT_STATUSES = {"CREATED", "QUEUED", "RUNNING", "PAUSED", "CANCELLING"}
+
 
 def _lineage_url(ui_base_url: str, pipeline_run_id: str) -> str:
     return f"{ui_base_url}/pipeline-runs/{pipeline_run_id}/lineage"
@@ -193,6 +197,9 @@ def _span_seconds(rows: list[dict]) -> int | None:
     """Wall clock from the earliest start to the latest completion across rows."""
     starts = [t for r in rows if (t := _utc(r.get("startedAt")))]
     ends = [t for r in rows if (t := _utc(r.get("completedAt")))]
+    if any(r.get("running") for r in rows):
+        # A running row has no completedAt yet but has used time up to now.
+        ends.append(datetime.now(tz=UTC))
     if not starts or not ends:
         return None
     return round((max(ends) - min(starts)).total_seconds())
@@ -867,9 +874,9 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
         incomplete = (
             total > len(rows)
             # Still running: more operations are coming.
-            or ended is None
+            or task_run.get("status") in IN_FLIGHT_STATUSES
             # The API serves at most a 7-day window, so a longer task run is cut short.
-            or ended > time_to
+            or (ended is not None and ended > time_to)
         )
         return rows, total, incomplete
 
@@ -940,12 +947,16 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
         for run in task_runs:
             run_ids_by_task[run.get("taskId")].append(run["id"])
 
+        def running(run: dict) -> bool:
+            return bool(run.get("startedAt")) and run.get("status") in IN_FLIGHT_STATUSES
+
         def task_seconds(run: dict) -> int | None:
             if run.get("completedAt"):
                 return _duration_seconds(run.get("startedAt"), run.get("completedAt"))
-            # Still running: count it so far, or the slow task in flight scores zero.
-            started = _utc(run.get("startedAt"))
-            return round((now - started).total_seconds()) if started else None
+            if not running(run):
+                return None
+            # Count it so far, or the slow task in flight scores zero.
+            return round((now - _utc(run["startedAt"])).total_seconds())
 
         task_rows = [
             _compact(
@@ -955,9 +966,7 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
                     "name": run.get("taskName"),
                     "integration": run.get("integration"),
                     "status": run.get("status"),
-                    "running": True
-                    if run.get("startedAt") and not run.get("completedAt")
-                    else None,
+                    "running": True if running(run) else None,
                     "seconds": task_seconds(run),
                     "medianSeconds": (
                         round(statistics.median(past[run.get("taskId")]))

@@ -1,7 +1,7 @@
 import base64
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -752,6 +752,7 @@ ACCOUNT_ROUTES = {
                 "taskId": "load",
                 "pipelineId": "pipe-1",
                 "startedAt": "2026-12-05T05:00:00",
+                "status": "RUNNING",
             }
         ]
     ),
@@ -1094,6 +1095,7 @@ async def test_profile_run_counts_a_running_task_so_far_and_marks_its_operations
         "dbt", 0, start=(datetime.now().astimezone() - timedelta(hours=1)).isoformat()
     )
     del running["completedAt"]
+    running["status"] = "RUNNING"
     server, _ = _triage_server(
         {
             r"/pipeline_runs/run-1/task_runs$": _page([running, _task_run("done", 60)]),
@@ -1178,3 +1180,48 @@ async def test_profile_run_account_case_reaches_the_operations_fetch():
 
     # A naive startedAt with no completedAt is a running task; it must be profiled.
     assert _params(requests, r"/operations$")
+
+
+async def test_profile_run_does_not_count_a_finished_task_without_completed_at_as_running():
+    cancelled = _task_run("dbt", 0)
+    del cancelled["completedAt"]
+    cancelled["status"] = "CANCELLED"
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([cancelled, _task_run("done", 60)]),
+            r"/task_runs$": _page([]),
+            r"/operations$": _page([_operation("stg", 5)]),
+        }
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    tasks = result.data["tasks"]
+    assert [node["id"] for node in tasks["criticalPath"]] == ["tr-done"]
+    assert "running" not in next(row for row in tasks["slowest"] if row["id"] == "tr-done")
+    assert result.data["operations"][0]["truncated"] is False
+
+
+def test_profile_wall_clock_runs_to_now_while_a_row_is_running():
+    started = datetime.now(UTC) - timedelta(minutes=40)
+    rows = [
+        {
+            "id": "ingest",
+            "seconds": 300,
+            "startedAt": started.isoformat(),
+            "completedAt": (started + timedelta(seconds=300)).isoformat(),
+        },
+        {
+            "id": "dbt",
+            "seconds": 2100,
+            "running": True,
+            "dependsOn": ["ingest"],
+            "startedAt": (started + timedelta(seconds=300)).isoformat(),
+        },
+    ]
+
+    profile, _ = _profile(rows, top=10)
+
+    assert 2390 < profile["wallClockSeconds"] < 2410
+    assert profile["averageConcurrency"] <= 1.01

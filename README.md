@@ -19,7 +19,7 @@ Use Orchestra's hosted MCP endpoint:
 | `whats_broken` | Yes | Failing and warning pipeline runs in a window, pre-joined to the task runs that failed inside them, with messages, platform links and duration anomalies. | Triage |
 | `diagnose` | Yes | Deep dive on one task run: parameters, upstream task statuses, log tail and artifact filenames. | Triage |
 | `pipeline_context` | Yes | A pipeline's metadata, full definition, integrations, recent run outcomes and median succeeded duration. | Triage |
-| `profile_run` | Yes | Why a pipeline run was slow: task durations against their 7-day median, then the slowest operations (e.g. dbt models), critical path and bottlenecks of the longest tasks. | Triage |
+| `profile_run` | Yes | Why a pipeline run was slow: task durations against their median over the 7 days before the run, then the slowest operations (e.g. dbt models), critical path and bottlenecks of the longest tasks. | Triage |
 | `get_pipeline` | Yes | Fetch a single pipeline. Provide exactly one selector: pipeline_id, alias, or repository together with yaml_path (`GET /pipeline`). | Pipelines |
 | `list_pipelines` | Yes | List pipelines (`GET /pipelines`). | Pipelines |
 | `create_pipeline` | Yes | Create a pipeline (`POST /pipelines`). | Pipelines |
