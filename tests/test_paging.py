@@ -81,3 +81,17 @@ async def test_middleware_shrinks_a_page_wrapped_in_result():
 
     assert len(result.content[0].text) <= MAX_RESULT_CHARS
     assert result.structured_content["result"]["pageSize"] == 10
+
+
+async def test_non_ascii_pages_are_measured_as_sent():
+    server = FastMCP("test", middleware=[PageSizeMiddleware()])
+
+    @server.tool
+    def list_incident_events() -> dict:
+        # ~30k characters as sent, ~180k with ASCII escaping.
+        return _page(1, 10, [{"id": i, "comment": "日本語" * 1_000} for i in range(10)])
+
+    async with Client(server) as client:
+        result = await client.call_tool("list_incident_events", {})
+
+    assert result.structured_content["pageSize"] == 10

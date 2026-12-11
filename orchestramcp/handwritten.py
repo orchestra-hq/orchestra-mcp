@@ -55,6 +55,13 @@ _DOWNLOAD_OUTPUT_SCHEMA = DownloadResult.model_json_schema()
 
 
 # Mirrors the header's description in the public spec, which the generated tools inherit.
+MaxBytes = Annotated[
+    int,
+    Field(
+        description=f"Most bytes to return; default {CHUNK_BYTES}, at most {MAX_DOWNLOAD_BYTES}."
+    ),
+]
+
 AccountId = Annotated[
     UUID4 | None,
     Field(
@@ -260,6 +267,8 @@ def register_handwritten(
         account_id: UUID | None,
     ) -> ToolResult:
         max_bytes = max(4, min(max_bytes, MAX_DOWNLOAD_BYTES))
+        if range_header and "," in range_header:
+            raise ToolError("range_header takes a single range, e.g. 'bytes=0-29999'.")
         headers = _account_headers(account_id)
         if range_header:
             headers["Range"] = range_header
@@ -283,8 +292,13 @@ def register_handwritten(
         served = re.fullmatch(
             r"bytes (\d+)-\d+/(\d+|\*)", response.headers.get("content-range", "")
         )
+        if range_header and not served:
+            raise ToolError(f"The server ignored range_header for {filename}.")
         start, total = (int(served[1]), served[2]) if served else (0, None)
-        total = total or response.headers.get("content-length", "*")
+        # A compressed body's length is not its decoded length.
+        if not total and response.headers.get("content-encoding", "identity") == "identity":
+            total = response.headers.get("content-length")
+        total = total or "*"
 
         # A tail range can start mid-character.
         lead = 0
@@ -330,7 +344,7 @@ def register_handwritten(
         task_run_id: str,
         filename: str,
         range_header: str | None = None,
-        max_bytes: int = CHUNK_BYTES,
+        max_bytes: MaxBytes = CHUNK_BYTES,
         account_id: AccountId = None,
     ) -> ToolResult:
         path = f"/public/pipeline_runs/{pipeline_run_id}/task_runs/{task_run_id}/logs/download"
@@ -348,7 +362,7 @@ def register_handwritten(
         task_run_id: str,
         filename: str,
         range_header: str | None = None,
-        max_bytes: int = CHUNK_BYTES,
+        max_bytes: MaxBytes = CHUNK_BYTES,
         account_id: AccountId = None,
     ) -> ToolResult:
         path = f"/public/pipeline_runs/{pipeline_run_id}/task_runs/{task_run_id}/artifacts/download"

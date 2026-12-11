@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 import os
 import re
@@ -53,7 +54,7 @@ async def test_download_log_returns_text_with_range():
 
     def handler(request):
         calls.append((str(request.url), request.headers.get("Range")))
-        return httpx.Response(200, content=b"hello logs")
+        return httpx.Response(206, content=b"hello logs", headers={"Content-Range": "bytes 0-9/10"})
 
     async with Client(_server(handler)) as client:
         result = await client.call_tool(
@@ -304,6 +305,39 @@ async def test_download_unsatisfiable_range_keeps_its_hint_through_the_error_hoo
                     "range_header": "bytes=9-",
                 },
             )
+
+
+@pytest.mark.parametrize(
+    ("range_header", "match"),
+    [("bytes=0-9,20-29", "single range"), ("bytes=-10", "ignored range_header")],
+)
+async def test_download_refuses_ranges_it_cannot_honour(range_header, match):
+    # The server ignores Range and sends the whole file.
+    async with Client(_server(lambda request: httpx.Response(200, content=b"x" * 100))) as c:
+        with pytest.raises(ToolError, match=match):
+            await c.call_tool(
+                "download_task_run_log",
+                {
+                    "pipeline_run_id": "pr",
+                    "task_run_id": "tr",
+                    "filename": "f",
+                    "range_header": range_header,
+                },
+            )
+
+
+async def test_download_does_not_report_a_compressed_length_as_the_file_size():
+    def handler(request):
+        return httpx.Response(
+            200, content=gzip.compress(b"log"), headers={"Content-Encoding": "gzip"}
+        )
+
+    async with Client(_server(handler)) as client:
+        result = await client.call_tool(
+            "download_task_run_log", {"pipeline_run_id": "pr", "task_run_id": "tr", "filename": "f"}
+        )
+
+    assert _download_result(result)["content_range"].endswith("/*")
 
 
 # --- composite triage tools ---

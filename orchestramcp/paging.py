@@ -20,7 +20,7 @@ def shrink_page(page: dict) -> dict:
             "results": page["results"][:new_size],
             "note": f"Page too large; continue with page={first + 1}, page_size={new_size}.",
         }
-        if new_size == 1 or len(json.dumps(smaller)) <= MAX_RESULT_CHARS:
+        if new_size == 1 or len(json.dumps(smaller, ensure_ascii=False)) <= MAX_RESULT_CHARS:
             return smaller
     return page
 
@@ -40,7 +40,7 @@ class PageSizeMiddleware(Middleware):
             isinstance(page, dict)
             and isinstance(page.get("pageSize"), int)
             and isinstance(page.get("results"), list)
-            and len(json.dumps(page)) > MAX_RESULT_CHARS
+            and len(json.dumps(page, ensure_ascii=False)) > MAX_RESULT_CHARS
         ):
             return result
         smaller = shrink_page(page)
