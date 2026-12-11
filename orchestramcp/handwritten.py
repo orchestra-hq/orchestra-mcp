@@ -340,16 +340,17 @@ def register_handwritten(
 
 
 def _clamp_range(byte_range: str, max_bytes: int) -> str:
-    """Narrow a single 'bytes=' range to at most max_bytes."""
+    """Narrow one 'bytes=' range to at most max_bytes, e.g. with max_bytes=25000:
+    bytes=-65536 -> bytes=-25000, bytes=100- -> bytes=100-25099, bytes=0-99 unchanged."""
     unit, _, spec = byte_range.strip().partition("=")
-    first, dash, last = spec.partition("-")
-    if unit != "bytes" or not dash or not (first + last).isdecimal():
+    start, dash, end = spec.partition("-")
+    if unit != "bytes" or not dash or not (start + end).isdecimal():
         # Anything else could return more than max_bytes.
         raise ToolError(f"range_header must be one range like 'bytes=0-99', not {byte_range!r}.")
-    if not first:  # a suffix: the last N bytes
-        return f"bytes=-{min(int(last), max_bytes)}"
-    end = int(first) + max_bytes - 1
-    return f"bytes={first}-{min(int(last or end), end)}"
+    if not start:  # 'bytes=-N' is the last N bytes
+        return f"bytes=-{min(int(end), max_bytes)}"
+    last_allowed = int(start) + max_bytes - 1
+    return f"bytes={start}-{min(int(end or last_allowed), last_allowed)}"
 
 
 def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: str) -> None:
