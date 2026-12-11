@@ -1,5 +1,4 @@
 import base64
-import re
 import statistics
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -342,10 +341,10 @@ def register_handwritten(
 
 def _clamp_range(byte_range: str, max_bytes: int) -> str:
     """Narrow a single 'bytes=' range to at most max_bytes; anything else is sent as-is."""
-    match = re.fullmatch(r"bytes=(\d*)-(\d*)", byte_range.strip())
-    if not match or not any(match.groups()):
+    unit, _, spec = byte_range.strip().partition("=")
+    first, dash, last = spec.partition("-")
+    if unit != "bytes" or not dash or not (first + last).isdecimal():
         return byte_range
-    first, last = match.groups()
     if not first:  # a suffix: the last N bytes
         return f"bytes=-{min(int(last), max_bytes)}"
     end = int(first) + max_bytes - 1
