@@ -881,12 +881,14 @@ def test_critical_path_gives_up_on_a_cycle():
     assert _critical_path({"a": 1, "b": 1}, {"a": ["b"], "b": ["a"]}) == ([], {}, {})
 
 
-def _task_run(task_id, seconds, depends_on=(), start="2026-12-05T05:00:00+00:00"):
+def _task_run(
+    task_id, seconds, depends_on=(), start="2026-12-05T05:00:00+00:00", pipeline_run_id="run-1"
+):
     started = datetime.fromisoformat(start)
     return {
         "id": f"tr-{task_id}",
         "pipelineId": "pipe-1",
-        "pipelineRunId": "run-1",
+        "pipelineRunId": pipeline_run_id,
         "taskId": task_id,
         "taskName": task_id,
         "integration": "DBT_CORE" if task_id == "dbt" else "FIVETRAN",
@@ -923,7 +925,14 @@ async def test_profile_run_profiles_tasks_and_the_critical_path_tasks_operations
                     _task_run("side", 60),
                 ]
             ),
-            r"/task_runs$": _page([_task_run("dbt", 900), _task_run("dbt", 1000)]),
+            r"/task_runs$": _page(
+                [
+                    _task_run("dbt", 900, pipeline_run_id="old-1"),
+                    _task_run("dbt", 1000, pipeline_run_id="old-2"),
+                    # The profiled run itself is never part of its own baseline.
+                    _task_run("dbt", 5000),
+                ]
+            ),
             r"/operations$": lambda request: (
                 _page(
                     [
@@ -944,10 +953,10 @@ async def test_profile_run_profiles_tasks_and_the_critical_path_tasks_operations
 
     data = result.data
     tasks = data["tasks"]
-    assert [node["id"] for node in tasks["criticalPath"]] == ["ingest", "dbt"]
+    assert [node["id"] for node in tasks["criticalPath"]] == ["tr-ingest", "tr-dbt"]
     assert tasks["criticalPathSeconds"] == 1800
     assert tasks["wallClockSeconds"] == 1800
-    dbt = next(row for row in tasks["slowest"] if row["id"] == "dbt")
+    dbt = next(row for row in tasks["slowest"] if row["id"] == "tr-dbt")
     assert dbt["medianSeconds"] == 950
     assert dbt["onCriticalPath"] is True
 
@@ -1061,3 +1070,111 @@ async def test_profile_run_marks_a_task_run_longer_than_the_window_truncated():
         result = await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
 
     assert result.data["operations"][0]["truncated"] is True
+
+
+async def test_profile_run_takes_task_history_from_the_week_before_the_run():
+    server, requests = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([_task_run("dbt", 60)]),
+            r"/task_runs$": _page([]),
+            r"/operations$": _page([]),
+        }
+    )
+
+    async with Client(server) as client:
+        await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    [params] = _params(requests, r"/public/task_runs$")
+    assert params["time_to"] == "2026-12-05T05:00:00+00:00"
+    assert params["time_from"].startswith("2026-11-28T05:00:01")
+
+
+async def test_profile_run_counts_a_running_task_so_far_and_marks_its_operations_incomplete():
+    running = _task_run(
+        "dbt", 0, start=(datetime.now().astimezone() - timedelta(hours=1)).isoformat()
+    )
+    del running["completedAt"]
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([running, _task_run("done", 60)]),
+            r"/task_runs$": _page([]),
+            r"/operations$": _page([_operation("stg", 5)]),
+        }
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    dbt = next(row for row in result.data["tasks"]["slowest"] if row["id"] == "tr-dbt")
+    assert dbt["running"] is True
+    assert 3500 < dbt["seconds"] < 3700
+    [profile] = result.data["operations"]
+    assert profile["task"] == "dbt"
+    assert profile["truncated"] is True
+
+
+async def test_profile_run_drops_operations_repeated_across_shifted_pages():
+    def operations(request):
+        page = int(request.url.params["page"])
+        # Page 2 repeats page 1's row, as when rows are inserted between requests.
+        return _page([_operation("stg", 5)], total=150, page=page)
+
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([_task_run("dbt", 60)]),
+            r"/task_runs$": _page([]),
+            r"/operations$": operations,
+        }
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    [profile] = result.data["operations"]
+    assert [row["id"] for row in profile["slowest"]] == ["stg"]
+    assert profile["secondsByType"]["MATERIALISATION"]["count"] == 1
+
+
+async def test_profile_run_keeps_task_runs_that_share_a_task_id():
+    first = _task_run("iter", 100)
+    second = {**_task_run("iter", 300), "id": "tr-iter-2"}
+    downstream = _task_run("dbt", 10, ["iter"], start="2026-12-05T05:05:00+00:00")
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([first, second, downstream]),
+            r"/task_runs$": _page([]),
+            r"/operations$": _page([]),
+        }
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("profile_run", {"pipeline_run_id": "run-1"})
+
+    path = [node["id"] for node in result.data["tasks"]["criticalPath"]]
+    assert path == ["tr-iter-2", "tr-dbt"]
+
+
+async def test_profile_run_reports_an_unknown_task_run_clearly():
+    server, _ = _triage_server(
+        {
+            r"/pipeline_runs/run-1/task_runs$": _page([_task_run("dbt", 60)]),
+            r"/public/task_runs/[^/]+$": lambda request: httpx.Response(404, json={}),
+            r"/task_runs$": _page([]),
+        }
+    )
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match="No task run found with ID tr-x"):
+            await client.call_tool(
+                "profile_run", {"pipeline_run_id": "run-1", "task_run_id": "tr-x"}
+            )
+
+
+async def test_profile_run_account_case_reaches_the_operations_fetch():
+    server, requests = _triage_server(ACCOUNT_ROUTES)
+
+    async with Client(server) as client:
+        await client.call_tool("profile_run", {**ACCOUNT_TOOL_CALLS["profile_run"]})
+
+    # A naive startedAt with no completedAt is a running task; it must be profiled.
+    assert _params(requests, r"/operations$")

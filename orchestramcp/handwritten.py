@@ -91,7 +91,7 @@ LOG_TAIL_BYTES = 8 * 1024
 # profile_run caps. A large dbt run is thousands of operations; fetching is bounded
 # so the call finishes inside the Lambda deadline and the response stays small.
 OPERATIONS_PAGE_SIZE = 100
-OPERATION_FETCH_CONCURRENCY = 4
+PAGE_FETCH_CONCURRENCY = 4
 MAX_OPERATIONS_PER_TASK_RUN = 3000
 MAX_OPERATION_PROFILES = 3
 MAX_RUN_TASK_RUNS = 200
@@ -176,13 +176,23 @@ def _task_digest(task_run: dict) -> dict:
     )
 
 
-def _span_seconds(rows: list[dict]) -> int | None:
-    """Wall clock from the earliest start to the latest completion across rows."""
+def _utc(value: str | None) -> datetime | None:
+    """Parse an API timestamp as aware UTC, reading one without an offset as UTC.
+
+    Aware and naive datetimes cannot be compared, so every timestamp profile_run
+    compares goes through here.
+    """
     try:
-        starts = [datetime.fromisoformat(r["startedAt"]) for r in rows if r.get("startedAt")]
-        ends = [datetime.fromisoformat(r["completedAt"]) for r in rows if r.get("completedAt")]
+        parsed = datetime.fromisoformat(value)
     except (TypeError, ValueError):
         return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _span_seconds(rows: list[dict]) -> int | None:
+    """Wall clock from the earliest start to the latest completion across rows."""
+    starts = [t for r in rows if (t := _utc(r.get("startedAt")))]
+    ends = [t for r in rows if (t := _utc(r.get("completedAt")))]
     if not starts or not ends:
         return None
     return round((max(ends) - min(starts)).total_seconds())
@@ -801,51 +811,73 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
             ),
         }
 
+    async def _all_pages(
+        path: str, params: dict, page_size: int, limit: int, account_id: UUID | None, keep=None
+    ) -> tuple[list[dict], int]:
+        """Like _paged, but fetches the pages after the first concurrently.
+
+        ``keep`` trims each result as its page lands, so a caller never holds whole
+        payloads for every page at once.
+        """
+        semaphore = asyncio.Semaphore(PAGE_FETCH_CONCURRENCY)
+
+        async def page(number: int) -> tuple[list[dict], int]:
+            async with semaphore:
+                payload = await _get(
+                    path, account_id, {**params, "page": number, "page_size": page_size}
+                )
+            results = payload.get("results") or []
+            return [keep(r) for r in results] if keep else results, payload.get("total") or 0
+
+        results, total = await page(1)
+        pages = math.ceil(min(total, limit) / page_size)
+        for batch, _ in await asyncio.gather(*(page(n) for n in range(2, pages + 1))):
+            results.extend(batch)
+        return results[:limit], total
+
     async def _operations(task_run: dict, account_id: UUID | None) -> tuple[list[dict], int, bool]:
-        """A task run's operations, trimmed to profiling fields, pages fetched concurrently.
+        """A task run's operations, trimmed to profiling fields, and whether any are missing.
 
         /operations serves the last 24 hours unless given a window, even when filtered
         by task run, so the window is anchored on the task run's own start.
         """
-        started = task_run.get("startedAt") or task_run.get("createdAt")
-        try:
-            time_from = datetime.fromisoformat(started) - timedelta(hours=1)
-        except (TypeError, ValueError):
-            time_from = datetime.now(tz=UTC) - timedelta(hours=MAX_WINDOW_HOURS - 1)
+        now = datetime.now(tz=UTC)
+        started = _utc(task_run.get("startedAt") or task_run.get("createdAt"))
+        time_from = (
+            started - timedelta(hours=1) if started else now - timedelta(hours=MAX_WINDOW_HOURS - 1)
+        )
         time_to = time_from + timedelta(hours=MAX_WINDOW_HOURS) - timedelta(seconds=1)
-        # The API serves at most a 7-day window, so a longer task run is cut short.
-        try:
-            ended = datetime.fromisoformat(task_run["completedAt"])
-        except (KeyError, TypeError, ValueError):
-            ended = datetime.now(tz=UTC)
-        window_cut = ended > time_to
-        params = {
-            "task_run_id": task_run["id"],
-            "time_from": time_from.isoformat(),
-            "time_to": time_to.isoformat(),
-            "page_size": OPERATIONS_PAGE_SIZE,
-        }
-        semaphore = asyncio.Semaphore(OPERATION_FETCH_CONCURRENCY)
-
-        async def page(number: int) -> tuple[list[dict], int]:
-            async with semaphore:
-                payload = await _get("/public/operations", account_id, {**params, "page": number})
+        ended = _utc(task_run.get("completedAt"))
+        rows, total = await _all_pages(
+            "/public/operations",
+            {
+                "task_run_id": task_run["id"],
+                "time_from": time_from.isoformat(),
+                "time_to": time_to.isoformat(),
+            },
+            OPERATIONS_PAGE_SIZE,
+            MAX_OPERATIONS_PER_TASK_RUN,
+            account_id,
             # Trimmed as each page lands, so whole compiled SQL is never held for a run.
-            return [_operation_row(op) for op in payload.get("results") or []], payload.get(
-                "total"
-            ) or 0
-
-        rows, total = await page(1)
-        pages = math.ceil(min(total, MAX_OPERATIONS_PER_TASK_RUN) / OPERATIONS_PAGE_SIZE)
-        for batch, _ in await asyncio.gather(*(page(n) for n in range(2, pages + 1))):
-            rows.extend(batch)
-        return rows, total, window_cut
+            keep=_operation_row,
+        )
+        # Pages are offsets, so operations inserted mid-fetch (a running task run)
+        # shift them and can repeat a row.
+        rows = list({row["id"]: row for row in rows}.values())
+        incomplete = (
+            total > len(rows)
+            # Still running: more operations are coming.
+            or ended is None
+            # The API serves at most a 7-day window, so a longer task run is cut short.
+            or ended > time_to
+        )
+        return rows, total, incomplete
 
     @server.tool(
         description=(
             "Start here for 'why was this run slow', 'slowest dbt models', 'where is the "
             "bottleneck' or 'where does the time go'. Profiles one pipeline run: each task's "
-            "duration against its 7-day median, the critical path through the task DAG, and "
+            "duration against its median over the 7 days before the run, the critical path through the task DAG, and "
             "wall clock vs summed time (concurrency). Then, for the longest critical-path tasks "
             "(or task_run_id), the same over their operations (dbt models, tests, sources, "
             "syncs, refreshes): slowest operations with slack, downstream count, rows, credits "
@@ -873,42 +905,71 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
         if not task_runs:
             raise ToolError(f"No task runs found for pipeline run {pipeline_run_id}.")
 
-        time_from, time_to, _ = _window(MAX_WINDOW_HOURS)
-        history, _ = await _paged(
+        now = datetime.now(tz=UTC)
+        # "Normal" is the week before this run, not the week before now, so an older
+        # run is not judged against later ones nor against itself.
+        run_start = min((t for r in task_runs if (t := _utc(r.get("startedAt")))), default=now)
+        history, _ = await _all_pages(
             "/public/task_runs",
             {
                 "pipeline_ids": task_runs[0].get("pipelineId"),
                 "status": "SUCCEEDED",
-                "time_from": time_from,
-                "time_to": time_to,
+                "time_from": (
+                    run_start - timedelta(hours=MAX_WINDOW_HOURS) + timedelta(seconds=1)
+                ).isoformat(),
+                "time_to": run_start.isoformat(),
                 "include_superseded": "false",
             },
             RUNS_PAGE_SIZE,
+            # ponytail: one cap across all tasks, so a big hourly pipeline gets medians
+            # from its last few runs only; a per-task history endpoint would fix that.
             MAX_TASK_HISTORY,
-            account_id=account_id,
+            account_id,
         )
         past: dict[str, list[int]] = defaultdict(list)
         for past_run in history:
+            if past_run.get("pipelineRunId") == pipeline_run_id:
+                continue
             seconds = _duration_seconds(past_run.get("startedAt"), past_run.get("completedAt"))
             if seconds is not None:
                 past[past_run.get("taskId")].append(seconds)
 
+        # Keyed by task run, not task: several task runs in one run can share a taskId
+        # (iterators), and dependsOn names tasks, so each edge fans out to all of them.
+        run_ids_by_task: dict[str, list[str]] = defaultdict(list)
+        for run in task_runs:
+            run_ids_by_task[run.get("taskId")].append(run["id"])
+
+        def task_seconds(run: dict) -> int | None:
+            if run.get("completedAt"):
+                return _duration_seconds(run.get("startedAt"), run.get("completedAt"))
+            # Still running: count it so far, or the slow task in flight scores zero.
+            started = _utc(run.get("startedAt"))
+            return round((now - started).total_seconds()) if started else None
+
         task_rows = [
             _compact(
                 {
-                    "id": run.get("taskId") or run.get("id"),
+                    "id": run["id"],
+                    "taskId": run.get("taskId"),
                     "name": run.get("taskName"),
-                    "taskRunId": run.get("id"),
                     "integration": run.get("integration"),
                     "status": run.get("status"),
-                    "seconds": _duration_seconds(run.get("startedAt"), run.get("completedAt")),
+                    "running": True
+                    if run.get("startedAt") and not run.get("completedAt")
+                    else None,
+                    "seconds": task_seconds(run),
                     "medianSeconds": (
                         round(statistics.median(past[run.get("taskId")]))
                         if past[run.get("taskId")]
                         else None
                     ),
                     "anomalies": _anomalies(run),
-                    "dependsOn": run.get("dependsOn"),
+                    "dependsOn": [
+                        run_id
+                        for task_id in run.get("dependsOn") or []
+                        for run_id in run_ids_by_task.get(task_id, [])
+                    ],
                     "startedAt": run.get("startedAt"),
                     "completedAt": run.get("completedAt"),
                 }
@@ -920,7 +981,12 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
         if task_run_id:
             targets = [run for run in task_runs if run.get("id") == task_run_id]
             if not targets:
-                target = await _get(f"/public/task_runs/{task_run_id}", account_id=account_id)
+                try:
+                    target = await _get(f"/public/task_runs/{task_run_id}", account_id=account_id)
+                except OrchestraAPIError as exc:
+                    if exc.status_code == 404:
+                        raise ToolError(f"No task run found with ID {task_run_id}.") from exc
+                    raise
                 if target.get("pipelineRunId") != pipeline_run_id:
                     raise ToolError(
                         f"Task run {task_run_id} belongs to pipeline run "
@@ -928,19 +994,16 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
                     )
                 targets = [target]
         else:
-            runs_by_task = {(run.get("taskId") or run.get("id")): run for run in task_runs}
-            on_path = [runs_by_task[node] for node in task_path]
-            targets = sorted(
-                on_path,
-                key=lambda run: (
-                    _duration_seconds(run.get("startedAt"), run.get("completedAt")) or 0
-                ),
-                reverse=True,
-            )[:MAX_OPERATION_PROFILES]
+            runs_by_id = {run["id"]: run for run in task_runs}
+            seconds_by_id = {row["id"]: row.get("seconds") or 0 for row in task_rows}
+            targets = [
+                runs_by_id[run_id]
+                for run_id in sorted(task_path, key=seconds_by_id.__getitem__, reverse=True)
+            ][:MAX_OPERATION_PROFILES]
 
         operation_profiles = []
         for target in targets:
-            rows, total, window_cut = await _operations(target, account_id)
+            rows, total, incomplete = await _operations(target, account_id)
             if not rows:
                 continue
             by_type: dict[str, dict] = defaultdict(lambda: {"count": 0, "seconds": 0.0})
@@ -965,7 +1028,7 @@ def _register_triage(server: FastMCP, client: httpx.AsyncClient, ui_base_url: st
                     "task": target.get("taskName"),
                     "integration": target.get("integration"),
                     "operationCount": total,
-                    "truncated": total > len(rows) or window_cut,
+                    "truncated": incomplete,
                     "secondsByType": {
                         kind: {"count": agg["count"], "seconds": round(agg["seconds"], 1)}
                         for kind, agg in sorted(
