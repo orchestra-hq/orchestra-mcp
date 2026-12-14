@@ -23,6 +23,9 @@ AGENTS = str(Path(__file__).parent / "fixtures" / "openapi_agents.json")
 # the growth is worth its tokens, and whether coarsening in spec.py would pay for it.
 MAX_TOOLS = 78
 MAX_SCHEMA_BYTES = 108_000
+# Code Mode renders every output schema into the prompt as the tools' return types,
+# so they are budgeted the same way (~79 KB at the time of writing).
+MAX_OUTPUT_SCHEMA_BYTES = 82_000
 
 ENGINE_BASE_URL = "https://example.com/api/engine"
 PLATFORM_BASE_URL = "https://example.com/public/v1"
@@ -276,7 +279,7 @@ async def test_agents_tool_calls_through_the_agents_client():
 
     def agents_handler(request):
         calls.append(str(request.url))
-        return httpx.Response(200, json={"items": []})
+        return httpx.Response(200, json={"page": 1, "pageSize": 50, "total": 0, "results": []})
 
     async with Client(_server(agents_handler=agents_handler)) as client:
         await client.call_tool("list_agents", {})
@@ -338,3 +341,75 @@ async def test_instructions_route_triage_to_the_composite_tools():
         assert name in server.instructions
     diagnose = (await _tools_by_name(server))["diagnose"]
     assert "It does not return" in diagnose.description
+
+
+# --- output schemas ---
+
+SKILL = {
+    "skillId": "s1",
+    "organisationId": "o1",
+    "accountId": "a1",
+    "name": "triage",
+    "description": "Triage failures",
+    "createdAt": "2026-12-01T00:00:00Z",
+    "createdBy": None,
+    "updatedAt": "2026-12-01T00:00:00Z",
+}
+
+
+def _skills_page(*skills):
+    return {"page": 1, "pageSize": 50, "total": len(skills), "results": list(skills)}
+
+
+@pytest.mark.parametrize("tool_name", ["list_skills", "list_pipeline_runs", "list_agents"])
+async def test_list_tools_advertise_a_page_whose_results_are_typed(tool_name):
+    schema = (await _tools_by_name(_server()))[tool_name].output_schema
+
+    assert {"page", "pageSize", "total", "results"} <= set(schema["required"])
+    item = schema["properties"]["results"]["items"]
+    assert item["type"] == "object" and item["properties"]
+
+
+async def test_a_response_that_may_be_a_list_advertises_no_output_schema():
+    # list_pipelines answers a bare list unless asked for a page, and MCP clients
+    # unwrap the {"result": ...} FastMCP sends it as, so no object schema fits.
+    tools = await _tools_by_name(_server())
+    assert tools["list_pipelines"].output_schema is None
+
+
+async def test_no_output_schema_is_a_union_with_text():
+    for tool in await _server().list_tools():
+        schema = tool.output_schema
+        assert schema is None or schema["type"] == "object", tool.name
+
+
+async def test_a_result_the_api_has_since_grown_still_reaches_the_caller():
+    grown = _skills_page({**SKILL, "storageProvider": "SVN", "newField": {"x": 1}}) | {"next": 2}
+
+    async with Client(
+        _server(agents_handler=lambda request: httpx.Response(200, json=grown))
+    ) as client:
+        result = await client.call_tool("list_skills", {})
+
+    assert result.structured_content == grown
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(httpx.Response(500, json={"detail": "boom"}), id="api error"),
+        pytest.param(httpx.Response(200, text="not json"), id="success that is not json"),
+    ],
+)
+async def test_a_failed_call_is_an_error_rather_than_text(response):
+    async with Client(_server(agents_handler=lambda request: response)) as client:
+        result = await client.call_tool("list_skills", {}, raise_on_error=False)
+
+    assert result.is_error
+    assert result.structured_content is None
+
+
+async def test_output_schemas_within_budget():
+    tools = await _server().list_tools()
+    size = sum(len(json.dumps(t.output_schema)) for t in tools if t.output_schema)
+    assert size <= MAX_OUTPUT_SCHEMA_BYTES

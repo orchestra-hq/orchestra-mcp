@@ -79,7 +79,8 @@ def build_server(
                 client=client,
                 mcp_component_fn=adapt_component,
                 mcp_names=names,
-                validate_output=False,
+                # The full response schema, which adapt_component trims to what is advertised.
+                validate_output=True,
             )
         )
     register_handwritten(server, engine.client, ui_base_url)
