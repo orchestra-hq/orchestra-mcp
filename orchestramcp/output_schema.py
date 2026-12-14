@@ -25,25 +25,31 @@ def typed_output_schema(schema: dict | None) -> dict | None:
     if not schema or schema.get("x-fastmcp-wrap-result"):
         return None
     defs = schema.get("$defs", {})
-    typed = {
-        "type": "object",
-        "properties": {
-            name: _shape(prop, defs) for name, prop in schema.get("properties", {}).items()
-        },
-    }
-    if "required" in schema:
-        typed["required"] = schema["required"]
+    properties, required = {}, []
+    # A composed response's fields are those of all its parts.
+    for part in [schema, *(_resolve(branch, defs) for branch in schema.get("allOf", []))]:
+        for name, prop in part.get("properties", {}).items():
+            properties[name] = _shape(prop, defs)
+        required += [name for name in part.get("required", []) if name not in required]
+    typed = {"type": "object", "properties": properties}
+    if required:
+        typed["required"] = required
     return typed
+
+
+def _resolve(schema, defs: dict) -> dict:
+    if not isinstance(schema, dict):
+        return {}
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        return _resolve(defs.get(ref.removeprefix("#/$defs/")), defs)
+    return schema
 
 
 def _shape(schema, defs: dict) -> dict:
     """A field's type: scalar, object or list, and which of those when it may be several,
     without an object's own fields."""
-    if not isinstance(schema, dict):
-        return {}
-    ref = schema.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#/$defs/"):
-        return _shape(defs.get(ref.removeprefix("#/$defs/")), defs)
+    schema = _resolve(schema, defs)
     shape = {"type": schema["type"]} if "type" in schema else {}
     if "items" in schema:
         shape["items"] = _shape(schema["items"], defs)
@@ -51,4 +57,6 @@ def _shape(schema, defs: dict) -> dict:
     branches = [branch for key in _UNIONS for branch in schema.get(key, [])]
     if branches:
         shape["anyOf"] = [_shape(branch, defs) for branch in branches]
+    if "allOf" in schema:
+        shape["allOf"] = [_shape(branch, defs) for branch in schema["allOf"]]
     return shape

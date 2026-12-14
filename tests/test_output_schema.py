@@ -69,6 +69,31 @@ def test_one_of_becomes_any_of_so_branches_reduced_alike_still_match():
     validate({"target": {"a": "x"}}, schema)
 
 
+def test_a_composed_response_has_the_fields_of_all_its_parts():
+    composed = {
+        "allOf": [
+            {"$ref": "#/$defs/SkillResponse"},
+            {
+                "type": "object",
+                "properties": {"owner": {"allOf": [{"$ref": "#/$defs/SkillResponse"}]}},
+                "required": ["owner"],
+            },
+        ],
+        "type": "object",
+        "$defs": {"SkillResponse": SKILL},
+    }
+
+    schema = typed_output_schema(composed)
+
+    assert schema["properties"] == {
+        "name": {"type": "string"},
+        "storageProvider": {"type": "string"},
+        "owner": {"allOf": [{"type": "object"}]},
+    }
+    assert schema["required"] == ["name", "owner"]
+    validate({"name": "triage", "owner": {"id": "o1"}, "extra": 1}, schema)
+
+
 def test_a_wrapped_non_object_response_advertises_no_schema():
     wrapped = {
         "type": "object",
