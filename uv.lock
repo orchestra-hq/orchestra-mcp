@@ -1124,6 +1124,7 @@ lambda = [
 [package.dev-dependencies]
 dev = [
     { name = "joserfc" },
+    { name = "jsonschema" },
     { name = "orchestramcp", extra = ["lambda"] },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1144,6 +1145,7 @@ provides-extras = ["lambda"]
 [package.metadata.requires-dev]
 dev = [
     { name = "joserfc", specifier = ">=1.7" },
+    { name = "jsonschema", specifier = ">=4.20" },
     { name = "orchestramcp", extras = ["lambda"] },
     { name = "pytest", specifier = ">=7.4.0" },
     { name = "pytest-asyncio", specifier = ">=0.21.0" },
