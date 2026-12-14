@@ -24,8 +24,8 @@ AGENTS = str(Path(__file__).parent / "fixtures" / "openapi_agents.json")
 MAX_TOOLS = 78
 MAX_SCHEMA_BYTES = 108_000
 # Code Mode renders every output schema into the prompt as the tools' return types,
-# so they are budgeted the same way (~79 KB at the time of writing).
-MAX_OUTPUT_SCHEMA_BYTES = 82_000
+# so they are budgeted the same way (~45 KB at the time of writing).
+MAX_OUTPUT_SCHEMA_BYTES = 48_000
 
 ENGINE_BASE_URL = "https://example.com/api/engine"
 PLATFORM_BASE_URL = "https://example.com/public/v1"
@@ -362,12 +362,13 @@ def _skills_page(*skills):
 
 
 @pytest.mark.parametrize("tool_name", ["list_skills", "list_pipeline_runs", "list_agents"])
-async def test_list_tools_advertise_a_page_whose_results_are_typed(tool_name):
+async def test_list_tools_advertise_a_page_of_results(tool_name):
+    # A required `results` lets `r["results"] if "results" in r else r` type-check:
+    # the fallback branch, which would iterate the page's keys, is ruled out.
     schema = (await _tools_by_name(_server()))[tool_name].output_schema
 
     assert {"page", "pageSize", "total", "results"} <= set(schema["required"])
-    item = schema["properties"]["results"]["items"]
-    assert item["type"] == "object" and item["properties"]
+    assert schema["properties"]["results"] == {"type": "array", "items": {"type": "object"}}
 
 
 async def test_a_response_that_may_be_a_list_advertises_no_output_schema():

@@ -1,23 +1,22 @@
-"""Output schemas for generated tools: precise enough to type a result, lenient enough
-never to refuse one.
+"""Output schemas for generated tools: the response's top-level fields and their types.
 
-Code Mode clients build each tool's return type from its ``outputSchema``, and render
-it into the prompt, so a schema is tokens the model re-reads. MCP clients also validate
-every result against it, so a constraint the API's response drifts from (an added
-field, a new enum value) would fail the call rather than just mistype it. What is kept
-is the shape: types, properties, required keys and items, down to a fixed depth.
+Code Mode clients build each tool's return type from its ``outputSchema``. With none
+more specific than "an object", the model can't tell a page from a list and writes
+fallback code that iterates the result's keys, which its type check then refuses.
+Naming the top-level fields, and which are always present, is enough to prevent that.
+
+Anything deeper is left as `Any`-typed objects and lists, for two reasons. Code Mode
+renders these types into the prompt, so a deeper schema is tokens the model re-reads.
+And MCP servers and clients validate every result against the schema, so a constraint
+the API's response outgrows (an added field, a new enum value) would fail the call.
 """
 
-_KEPT_KEYS = ("type", "required")
-_UNIONS = ("anyOf", "oneOf", "allOf")
+_UNIONS = ("anyOf", "oneOf")
 
 
 def typed_output_schema(schema: dict | None) -> dict | None:
     """The schema a generated tool advertises for its result, from the full one FastMCP
     extracts from the route's success response.
-
-    It types the response's own fields, and the fields of the items in its top-level
-    lists (a page's results); deeper objects stay `dict[str, Any]`.
 
     A response that is not an object is left without one. FastMCP wraps it as
     ``{"result": ...}`` to satisfy MCP, which requires an object schema, but clients
@@ -25,37 +24,31 @@ def typed_output_schema(schema: dict | None) -> dict | None:
     """
     if not schema or schema.get("x-fastmcp-wrap-result"):
         return None
-    return _trim(schema, schema.get("$defs", {}), typed=True, typed_items=False, response=True)
+    defs = schema.get("$defs", {})
+    typed = {
+        "type": "object",
+        "properties": {
+            name: _shape(prop, defs) for name, prop in schema.get("properties", {}).items()
+        },
+    }
+    if "required" in schema:
+        typed["required"] = schema["required"]
+    return typed
 
 
-def _trim(schema, defs: dict, typed: bool, typed_items: bool, response: bool = False) -> dict:
-    """Keep the shape of ``schema``: its properties when ``typed``, and its items'
-    properties when ``typed_items``. Only the ``response`` itself passes ``typed_items``
-    on to its fields."""
+def _shape(schema, defs: dict) -> dict:
+    """A field's type: scalar, object or list, and which of those when it may be several,
+    without an object's own fields."""
     if not isinstance(schema, dict):
         return {}
     ref = schema.get("$ref")
     if isinstance(ref, str) and ref.startswith("#/$defs/"):
-        return _trim(defs.get(ref.removeprefix("#/$defs/")), defs, typed, typed_items, response)
-
-    trimmed = {key: schema[key] for key in _KEPT_KEYS if key in schema}
-    if typed and "properties" in schema:
-        trimmed["properties"] = {
-            name: _trim(prop, defs, typed=False, typed_items=response)
-            for name, prop in schema["properties"].items()
-        }
-    else:
-        trimmed.pop("required", None)
-    if typed and isinstance(schema.get("additionalProperties"), dict):
-        trimmed["additionalProperties"] = _trim(
-            schema["additionalProperties"], defs, typed=False, typed_items=False
-        )
+        return _shape(defs.get(ref.removeprefix("#/$defs/")), defs)
+    shape = {"type": schema["type"]} if "type" in schema else {}
     if "items" in schema:
-        trimmed["items"] = _trim(schema["items"], defs, typed=typed_items, typed_items=False)
-    for key in _UNIONS:
-        if key in schema:
-            # oneOf becomes anyOf: branches trimmed to the same shape would all match.
-            trimmed["allOf" if key == "allOf" else "anyOf"] = [
-                _trim(branch, defs, typed, typed_items, response) for branch in schema[key]
-            ]
-    return trimmed
+        shape["items"] = _shape(schema["items"], defs)
+    # oneOf becomes anyOf: branches reduced to the same shape would all match.
+    branches = [branch for key in _UNIONS for branch in schema.get(key, [])]
+    if branches:
+        shape["anyOf"] = [_shape(branch, defs) for branch in branches]
+    return shape
