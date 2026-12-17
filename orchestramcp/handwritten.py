@@ -2,6 +2,7 @@ import base64
 import statistics
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
@@ -199,6 +200,7 @@ def register_handwritten(
     """
     _register_triage(server, client, ui_base_url)
     _register_workspace_git_connection(server, client, ui_base_url)
+    _register_outposts(server, client, ui_base_url)
 
     @server.tool(
         annotations=ToolAnnotations(title="Get Pipeline Run Lineage URL", readOnlyHint=True)
@@ -687,3 +689,66 @@ def _register_workspace_git_connection(
                 }
             ),
         }
+
+
+# How long relay_srv holds a run open for its result. The relay allows up to 60s, but the
+# request must finish within the client's 30s timeout; a longer action comes back unfinished.
+OUTPOST_ACTION_WAIT_SECONDS = 25
+
+
+def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: str) -> None:
+    """Outposts through relay_srv's people's routes, which decide what the credential may see
+    and run. This server keeps no outpost state and checks no permissions of its own."""
+    relay = f"{ui_base_url}/api/relay/requester/v1"
+
+    async def _call(method: str, path: str, account_id: UUID | None, **kwargs) -> Any:
+        try:
+            response = await client.request(
+                method, f"{relay}{path}", headers=_account_headers(account_id), **kwargs
+            )
+        except OrchestraAPIError as exc:
+            # The relay's own refusal (no RUN, outpost offline or unknown), without the engine
+            # API's status hints, which don't apply to it
+            raise ToolError(f"{exc.status_code}: {exc.message}") from exc
+        return response.json()
+
+    @server.tool(
+        description=(
+            "The outposts the caller may use: customer-hosted runners that execute actions, such "
+            "as shell commands or HTTP requests, inside the customer's own network. Each has an "
+            "alias to pass to run_outpost_action, and online_workers says whether it can run "
+            "anything now (0 means offline)."
+        ),
+        annotations=ToolAnnotations(title="List Outposts", readOnlyHint=True),
+    )
+    async def list_outposts(account_id: AccountId = None) -> dict:
+        listed = await _call("GET", "/outposts", account_id)
+        # The worker URL is for configuring a worker, not for the agent
+        return {"outposts": listed.get("outposts", [])}
+
+    @server.tool(
+        description=(
+            "Run one action on an outpost and return it with its result. action_type names an "
+            "action the outpost offers, such as std.command.run or std.http.request (which takes a "
+            "full url, not a path); the relay checks input against the type's schema and says "
+            "what's wrong. An offline outpost refuses the action rather "
+            f"than queueing it. The relay waits up to {OUTPOST_ACTION_WAIT_SECONDS}s: an action "
+            "still running then comes back with status queued or running and no result."
+        ),
+        annotations=ToolAnnotations(
+            title="Run Outpost Action", readOnlyHint=False, destructiveHint=True, openWorldHint=True
+        ),
+    )
+    async def run_outpost_action(
+        outpost_alias: str,
+        action_type: str,
+        input: dict[str, Any],
+        account_id: AccountId = None,
+    ) -> dict:
+        return await _call(
+            "POST",
+            f"/outposts/{quote(outpost_alias, safe='')}/actions",
+            account_id,
+            json={"type": action_type, "input": input},
+            params={"wait": OUTPOST_ACTION_WAIT_SECONDS},
+        )

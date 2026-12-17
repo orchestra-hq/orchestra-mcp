@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import re
 from datetime import datetime, timedelta
@@ -754,6 +755,8 @@ ACCOUNT_ROUTES = {
     r"/public/pipeline$": {"id": "pipe-1", "name": "nightly"},
     r"/pipelines/schema$": {"valid": True},
     r"/connection$": {"connected": False},
+    r"/outposts/prod/actions$": {"id": "act_1", "status": "succeeded"},
+    r"/outposts$": {"worker_url": "https://relay", "outposts": []},
 }
 
 ACCOUNT_TOOL_CALLS = {
@@ -768,6 +771,8 @@ ACCOUNT_TOOL_CALLS = {
     },
     "validate_pipeline": {"pipeline_definition": {"version": "v1", "name": "demo"}},
     "get_workspace_git_connection": {},
+    "list_outposts": {},
+    "run_outpost_action": {"outpost_alias": "prod", "action_type": "std.command.run", "input": {}},
 }
 
 # Hand-written tools that never call the Orchestra API, so have no account to select.
@@ -850,3 +855,67 @@ async def test_git_connection_keeps_connected_when_unlinked():
         result = await client.call_tool("get_workspace_git_connection", {})
 
     assert result.structured_content == {"connected": False}
+
+
+# --- outposts ---
+
+RELAY_PATH = "/api/relay/requester/v1"
+
+
+async def test_list_outposts_returns_the_relays_outposts_without_the_worker_url():
+    outpost = {"alias": "prod", "display_name": "Prod", "online_workers": 1}
+    server, requests = _triage_server(
+        {rf"^{RELAY_PATH}/outposts$": {"worker_url": "wss://relay", "outposts": [outpost]}},
+        ui_base_url="https://dev.getorchestra.io",
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("list_outposts", {})
+
+    assert result.structured_content == {"outposts": [outpost]}
+    assert str(requests[0].url) == f"https://dev.getorchestra.io{RELAY_PATH}/outposts"
+    assert requests[0].headers["Authorization"] == "Bearer test-api-key"
+
+
+async def test_run_outpost_action_posts_the_action_and_returns_the_relays_answer():
+    action = {"id": "act_1", "status": "succeeded", "result": {"output": {"exit_code": 0}}}
+    server, requests = _triage_server({rf"^{RELAY_PATH}/outposts/my box/actions$": action})
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "run_outpost_action",
+            {
+                "outpost_alias": "my box",
+                "action_type": "std.command.run",
+                "input": {"command": "ls"},
+            },
+        )
+
+    assert result.structured_content == action
+    (request,) = requests
+    assert request.method == "POST"
+    assert request.url.raw_path.startswith(f"{RELAY_PATH}/outposts/my%20box/actions".encode())
+    assert request.url.params["wait"] == "25"
+    assert json.loads(request.content) == {"type": "std.command.run", "input": {"command": "ls"}}
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "message"),
+    [
+        (403, {"detail": "Forbidden"}, "403: Forbidden"),
+        (404, {"detail": "Not Found"}, "404: Not Found"),
+        (409, {"code": "outpost_offline", "message": "Outpost prod is offline"}, "offline"),
+    ],
+)
+async def test_run_outpost_action_returns_the_relays_refusal_as_a_tool_error(status, body, message):
+    server, _ = _triage_server({r"/actions$": httpx.Response(status, json=body)})
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match=message) as raised:
+            await client.call_tool(
+                "run_outpost_action",
+                {"outpost_alias": "prod", "action_type": "std.command.run", "input": {}},
+            )
+
+    # The engine API's hints (API keys, the Metadata API) don't apply to the relay
+    assert "Metadata API" not in str(raised.value)
