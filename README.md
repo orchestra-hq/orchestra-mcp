@@ -103,7 +103,7 @@ Use Orchestra's hosted MCP endpoint:
 | `delete_skill` | Yes | Delete a skill (`DELETE /skills/{skill_id}`). Only runs for a user signed in with OAuth; with an Orchestra API key it is refused. | Skills |
 | `import_skill` | Yes | Import a skill from git (`POST /skills/import`). | Skills |
 | `list_outposts` | Yes | The outposts the caller may use, with each one's alias and whether a worker is online (`GET /api/relay/requester/v1/outposts`). | Outposts |
-| `run_outpost_action` | Yes | Run one action, such as `std.command.run`, on an outpost and return its result; relay_srv decides whether the caller may (`POST /api/relay/requester/v1/outposts/{alias}/actions`). | Outposts |
+| `run_outpost_action` | Yes | Run one action, such as `std.command.run`, on an outpost and return its result, or a queued/running status with no result if it outlasts the 25s relay wait; relay_srv decides whether the caller may (`POST /api/relay/requester/v1/outposts/{alias}/actions`). | Outposts |
 <!-- available-tools:end -->
 
 ### Cursor
