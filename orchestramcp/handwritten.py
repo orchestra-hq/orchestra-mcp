@@ -733,7 +733,8 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
             "full url, not a path); the relay checks input against the type's schema and says "
             "what's wrong. An offline outpost refuses the action rather "
             f"than queueing it. The relay waits up to {OUTPOST_ACTION_WAIT_SECONDS}s: an action "
-            "still running then comes back with status queued or running and no result."
+            "still running then comes back with status queued or running and no result, and its "
+            "result can't be fetched later: don't run it again unless repeating it is safe."
         ),
         annotations=ToolAnnotations(
             title="Run Outpost Action", readOnlyHint=False, destructiveHint=True, openWorldHint=True

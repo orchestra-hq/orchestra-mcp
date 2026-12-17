@@ -18,7 +18,7 @@ PLATFORM = str(Path(__file__).parent / "fixtures" / "openapi_platform.json")
 AGENTS = str(Path(__file__).parent / "fixtures" / "openapi_agents.json")
 
 # Ceilings on the surface every model call re-reads, set just above the current
-# live numbers (79 tools with the two outpost tools, ~104 KB) so routine upstream growth trips the test and
+# live numbers (79 tools, ~104 KB) so routine upstream growth trips the test and
 # gets looked at. Raising them is a decision, not a formality: check first whether
 # the growth is worth its tokens, and whether coarsening in spec.py would pay for it.
 MAX_TOOLS = 80
