@@ -943,3 +943,13 @@ async def test_get_outpost_action_returns_the_relays_refusal_as_a_tool_error():
             await client.call_tool(
                 "get_outpost_action", {"outpost_alias": "prod", "action_id": "act_1"}
             )
+
+
+async def test_outpost_tools_keep_the_credential_hint_on_a_401():
+    server, _ = _triage_server(
+        {r"/outposts$": httpx.Response(401, json={"detail": "Unauthorized"})}
+    )
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match="401: Unauthorized — The Orchestra API key"):
+            await client.call_tool("list_outposts", {})

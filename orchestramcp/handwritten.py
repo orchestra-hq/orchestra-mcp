@@ -707,8 +707,10 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
                 method, f"{relay}{path}", headers=_account_headers(account_id), **kwargs
             )
         except OrchestraAPIError as exc:
-            # The relay's own refusal (no RUN, outpost offline or unknown), without the engine
-            # API's status hints, which don't apply to it
+            # The relay's own refusal (no RUN, outpost offline or unknown). The 401 hint is about
+            # the caller's credential and applies; the 403 one is about the engine API and doesn't.
+            if exc.status_code == 401:
+                raise ToolError(str(exc)) from exc
             raise ToolError(f"{exc.status_code}: {exc.message}") from exc
         return response.json()
 
