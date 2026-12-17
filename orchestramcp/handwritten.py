@@ -778,7 +778,7 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
 
     @server.tool(
         description=(
-            "One outpost: its online workers and the action types it can run, each with its name, "
+            "One outpost: how many workers are online and the action types it can run, each with its name, "
             "version, title and description. Includes the tools of the outpost's attached MCP "
             "servers, as action types named mcp.<server>.<tool>. For an action type's input "
             "schema, call get_outpost_action_type."

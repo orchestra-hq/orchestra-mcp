@@ -93,7 +93,7 @@ HANDWRITTEN_ROWS = (
     ),
     (
         "get_outpost",
-        "One outpost: its online workers and the action types it can run, attached MCP servers' tools included (`GET /api/relay/requester/v1/outposts/{alias}`).",
+        "One outpost: how many workers are online and the action types it can run, attached MCP servers' tools included (`GET /api/relay/requester/v1/outposts/{alias}`).",
         "Outposts",
     ),
     (
