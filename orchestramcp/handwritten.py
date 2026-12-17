@@ -733,8 +733,8 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
             "full url, not a path); the relay checks input against the type's schema and says "
             "what's wrong. An offline outpost refuses the action rather "
             f"than queueing it. The relay waits up to {OUTPOST_ACTION_WAIT_SECONDS}s: an action "
-            "still running then comes back with status queued or running and no result, and its "
-            "result can't be fetched later: don't run it again unless repeating it is safe."
+            "still running then comes back with status queued or running and no result: fetch it "
+            "with get_outpost_action by its id rather than running it again."
         ),
         annotations=ToolAnnotations(
             title="Run Outpost Action", readOnlyHint=False, destructiveHint=True, openWorldHint=True
@@ -751,5 +751,23 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
             f"/outposts/{quote(outpost_alias, safe='')}/actions",
             account_id,
             json={"type": action_type, "input": input},
+            params={"wait": OUTPOST_ACTION_WAIT_SECONDS},
+        )
+
+    @server.tool(
+        description=(
+            "An action run on an outpost, by the id run_outpost_action returned: its status, and "
+            "its result once finished. Waits up to "
+            f"{OUTPOST_ACTION_WAIT_SECONDS}s for an unfinished action to finish."
+        ),
+        annotations=ToolAnnotations(title="Get Outpost Action", readOnlyHint=True),
+    )
+    async def get_outpost_action(
+        outpost_alias: str, action_id: str, account_id: AccountId = None
+    ) -> dict:
+        return await _call(
+            "GET",
+            f"/outposts/{quote(outpost_alias, safe='')}/actions/{quote(action_id, safe='')}",
+            account_id,
             params={"wait": OUTPOST_ACTION_WAIT_SECONDS},
         )

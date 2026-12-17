@@ -88,7 +88,12 @@ HANDWRITTEN_ROWS = (
     ),
     (
         "run_outpost_action",
-        "Run one action, such as `std.command.run`, on an outpost and return its result, or a queued/running status with no result if it outlasts the 25s relay wait; relay_srv decides whether the caller may (`POST /api/relay/requester/v1/outposts/{alias}/actions`).",
+        "Run one action, such as `std.command.run`, on an outpost and return its result, or a queued/running status with no result if it outlasts the 25s relay wait (then use `get_outpost_action`); relay_srv decides whether the caller may (`POST /api/relay/requester/v1/outposts/{alias}/actions`).",
+        "Outposts",
+    ),
+    (
+        "get_outpost_action",
+        "An action run on an outpost, with its result once finished (`GET /api/relay/requester/v1/outposts/{alias}/actions/{id}`).",
         "Outposts",
     ),
 )

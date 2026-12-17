@@ -81,6 +81,7 @@ EXPECTED_TOOLS = {
     "pipeline_context",
     "get_workspace_git_connection",
     "list_outposts",
+    "get_outpost_action",
     "run_outpost_action",
     "reorder_monitors",
     "send_agent_session_message",

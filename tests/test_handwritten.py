@@ -755,7 +755,7 @@ ACCOUNT_ROUTES = {
     r"/public/pipeline$": {"id": "pipe-1", "name": "nightly"},
     r"/pipelines/schema$": {"valid": True},
     r"/connection$": {"connected": False},
-    r"/outposts/prod/actions$": {"id": "act_1", "status": "succeeded"},
+    r"/outposts/prod/actions(/act_1)?$": {"id": "act_1", "status": "succeeded"},
     r"/outposts$": {"worker_url": "https://relay", "outposts": []},
 }
 
@@ -773,6 +773,7 @@ ACCOUNT_TOOL_CALLS = {
     "get_workspace_git_connection": {},
     "list_outposts": {},
     "run_outpost_action": {"outpost_alias": "prod", "action_type": "std.command.run", "input": {}},
+    "get_outpost_action": {"outpost_alias": "prod", "action_id": "act_1"},
 }
 
 # Hand-written tools that never call the Orchestra API, so have no account to select.
@@ -919,3 +920,26 @@ async def test_run_outpost_action_returns_the_relays_refusal_as_a_tool_error(sta
 
     # The engine API's hints (API keys, the Metadata API) don't apply to the relay
     assert "Metadata API" not in str(raised.value)
+
+
+async def test_get_outpost_action_reads_the_action_waiting_for_it():
+    action = {"id": "act_1", "status": "running"}
+    server, requests = _triage_server({rf"^{RELAY_PATH}/outposts/prod/actions/act_1$": action})
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "get_outpost_action", {"outpost_alias": "prod", "action_id": "act_1"}
+        )
+
+    assert result.structured_content == action
+    assert requests[0].url.params["wait"] == "25"
+
+
+async def test_get_outpost_action_returns_the_relays_refusal_as_a_tool_error():
+    server, _ = _triage_server({r"/act_1$": httpx.Response(403, json={"detail": "Forbidden"})})
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match="403: Forbidden"):
+            await client.call_tool(
+                "get_outpost_action", {"outpost_alias": "prod", "action_id": "act_1"}
+            )
