@@ -756,6 +756,7 @@ ACCOUNT_ROUTES = {
     r"/pipelines/schema$": {"valid": True},
     r"/connection$": {"connected": False},
     r"/outposts/prod/actions(/act_1)?$": {"id": "act_1", "status": "succeeded"},
+    r"/outposts/prod$": {"alias": "prod", "action_types": [{"name": "std.command.run"}]},
     r"/outposts$": {"worker_url": "https://relay", "outposts": []},
 }
 
@@ -774,6 +775,8 @@ ACCOUNT_TOOL_CALLS = {
     "list_outposts": {},
     "run_outpost_action": {"outpost_alias": "prod", "action_type": "std.command.run", "input": {}},
     "get_outpost_action": {"outpost_alias": "prod", "action_id": "act_1"},
+    "get_outpost": {"outpost_alias": "prod"},
+    "get_outpost_action_type": {"outpost_alias": "prod", "action_type": "std.command.run"},
 }
 
 # Hand-written tools that never call the Orchestra API, so have no account to select.
@@ -953,3 +956,72 @@ async def test_outpost_tools_keep_the_credential_hint_on_a_401():
     async with Client(server) as client:
         with pytest.raises(ToolError, match="401: Unauthorized — The Orchestra API key"):
             await client.call_tool("list_outposts", {})
+
+
+COMMAND_RUN = {
+    "name": "std.command.run",
+    "version": 1,
+    "title": "Run a command",
+    "description": "Runs a shell command.",
+    "workbench": "none",
+    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+    "output_schema": None,
+    "secrets": None,
+    "env_secrets": False,
+}
+OUTPOST_DETAIL = {
+    "alias": "prod",
+    "display_name": "Prod",
+    "description": None,
+    "kind": "server",
+    "worker_url": "wss://relay",
+    "online_workers": [{"worker_id": "w1"}, {"worker_id": "w2"}],
+    "manifest_hash": "abc",
+    "action_types": [COMMAND_RUN],
+    "workbench_templates": [],
+    "default_template": None,
+}
+
+
+async def test_get_outpost_summarises_its_action_types_without_schemas():
+    server, requests = _triage_server({rf"^{RELAY_PATH}/outposts/prod$": OUTPOST_DETAIL})
+
+    async with Client(server) as client:
+        result = await client.call_tool("get_outpost", {"outpost_alias": "prod"})
+
+    assert result.structured_content == {
+        "alias": "prod",
+        "display_name": "Prod",
+        "kind": "server",
+        "online_workers": 2,
+        "action_types": [
+            {
+                "name": "std.command.run",
+                "version": 1,
+                "title": "Run a command",
+                "description": "Runs a shell command.",
+                "workbench": "none",
+            }
+        ],
+    }
+
+
+async def test_get_outpost_action_type_returns_the_types_schemas():
+    server, _ = _triage_server({rf"^{RELAY_PATH}/outposts/prod$": OUTPOST_DETAIL})
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "get_outpost_action_type", {"outpost_alias": "prod", "action_type": "std.command.run"}
+        )
+
+    assert result.structured_content == COMMAND_RUN
+
+
+async def test_get_outpost_action_type_names_a_type_the_outpost_lacks():
+    server, _ = _triage_server({rf"^{RELAY_PATH}/outposts/prod$": OUTPOST_DETAIL})
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match="offers no action type mcp.git.log"):
+            await client.call_tool(
+                "get_outpost_action_type", {"outpost_alias": "prod", "action_type": "mcp.git.log"}
+            )

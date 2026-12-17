@@ -718,7 +718,7 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
         description=(
             "The outposts the caller may use: customer-hosted runners that execute actions, such "
             "as shell commands or HTTP requests, inside the customer's own network. Each has an "
-            "alias to pass to run_outpost_action, and online_workers says whether it can run "
+            "alias to pass to get_outpost and run_outpost_action, and online_workers says whether it can run "
             "anything now (0 means offline)."
         ),
         annotations=ToolAnnotations(title="List Outposts", readOnlyHint=True),
@@ -731,9 +731,8 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
     @server.tool(
         description=(
             "Run one action on an outpost and return it with its result. action_type names an "
-            "action the outpost offers, such as std.command.run or std.http.request (which takes a "
-            "full url, not a path); the relay checks input against the type's schema and says "
-            "what's wrong. An offline outpost refuses the action rather "
+            "action the outpost offers (see get_outpost), such as std.command.run; input must "
+            "match its input schema (see get_outpost_action_type). An offline outpost refuses the action rather "
             f"than queueing it. The relay waits up to {OUTPOST_ACTION_WAIT_SECONDS}s: an action "
             "still running then comes back with status queued or running and no result: fetch it "
             "with get_outpost_action by its id rather than running it again."
@@ -773,3 +772,53 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
             account_id,
             params={"wait": OUTPOST_ACTION_WAIT_SECONDS},
         )
+
+    async def _outpost(outpost_alias: str, account_id: UUID | None) -> dict:
+        return await _call("GET", f"/outposts/{quote(outpost_alias, safe='')}", account_id)
+
+    @server.tool(
+        description=(
+            "One outpost: its online workers and the action types it can run, each with its name, "
+            "version, title and description. Includes the tools of the outpost's attached MCP "
+            "servers, as action types named mcp.<server>.<tool>. For an action type's input "
+            "schema, call get_outpost_action_type."
+        ),
+        annotations=ToolAnnotations(title="Get Outpost", readOnlyHint=True),
+    )
+    async def get_outpost(outpost_alias: str, account_id: AccountId = None) -> dict:
+        outpost = await _outpost(outpost_alias, account_id)
+        return {
+            **_compact(
+                {key: outpost.get(key) for key in ("alias", "display_name", "description", "kind")}
+            ),
+            "online_workers": len(outpost.get("online_workers") or []),
+            # Schemas left out: an outpost's catalogue can be long, and one type's is a call away
+            "action_types": [
+                _compact({key: entry.get(key) for key in _ACTION_TYPE_SUMMARY})
+                for entry in outpost.get("action_types") or []
+            ],
+        }
+
+    @server.tool(
+        description=(
+            "One action type an outpost offers, such as std.command.run or "
+            "mcp.<server>.<tool>: its description, the input schema run_outpost_action's input "
+            "must match, its output schema, and the secrets it takes."
+        ),
+        annotations=ToolAnnotations(title="Get Outpost Action Type", readOnlyHint=True),
+    )
+    async def get_outpost_action_type(
+        outpost_alias: str, action_type: str, account_id: AccountId = None
+    ) -> dict:
+        outpost = await _outpost(outpost_alias, account_id)
+        for entry in outpost.get("action_types") or []:
+            if entry.get("name") == action_type:
+                return entry
+        raise ToolError(
+            f"Outpost {outpost_alias} offers no action type {action_type}; "
+            "get_outpost lists the ones it does."
+        )
+
+
+# What get_outpost lists of each action type; the schemas are get_outpost_action_type's
+_ACTION_TYPE_SUMMARY = ("name", "version", "title", "description", "workbench")

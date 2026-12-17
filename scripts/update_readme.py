@@ -92,6 +92,16 @@ HANDWRITTEN_ROWS = (
         "Outposts",
     ),
     (
+        "get_outpost",
+        "One outpost: its online workers and the action types it can run, attached MCP servers' tools included (`GET /api/relay/requester/v1/outposts/{alias}`).",
+        "Outposts",
+    ),
+    (
+        "get_outpost_action_type",
+        "One action type an outpost offers, with the input schema `run_outpost_action` must match (from `GET /api/relay/requester/v1/outposts/{alias}`).",
+        "Outposts",
+    ),
+    (
         "get_outpost_action",
         "An action run on an outpost, with its result once finished (`GET /api/relay/requester/v1/outposts/{alias}/actions/{id}`).",
         "Outposts",

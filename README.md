@@ -104,6 +104,8 @@ Use Orchestra's hosted MCP endpoint:
 | `import_skill` | Yes | Import a skill from git (`POST /skills/import`). | Skills |
 | `list_outposts` | Yes | The outposts the caller may use, with each one's alias and whether a worker is online (`GET /api/relay/requester/v1/outposts`). | Outposts |
 | `run_outpost_action` | Yes | Run one action, such as `std.command.run`, on an outpost and return its result, or a queued/running status with no result if it outlasts the 25s relay wait (then use `get_outpost_action`); relay_srv decides whether the caller may (`POST /api/relay/requester/v1/outposts/{alias}/actions`). | Outposts |
+| `get_outpost` | Yes | One outpost: its online workers and the action types it can run, attached MCP servers' tools included (`GET /api/relay/requester/v1/outposts/{alias}`). | Outposts |
+| `get_outpost_action_type` | Yes | One action type an outpost offers, with the input schema `run_outpost_action` must match (from `GET /api/relay/requester/v1/outposts/{alias}`). | Outposts |
 | `get_outpost_action` | Yes | An action run on an outpost, with its result once finished (`GET /api/relay/requester/v1/outposts/{alias}/actions/{id}`). | Outposts |
 <!-- available-tools:end -->
 
