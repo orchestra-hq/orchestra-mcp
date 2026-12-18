@@ -3,9 +3,11 @@ import re
 
 import httpx
 import pytest
+from fastmcp import Client, FastMCP
 
-from orchestramcp.client import build_http_client
+from orchestramcp.client import HideOutpostToolsWithoutOutposts, build_http_client
 from orchestramcp.errors import OrchestraAPIError
+from orchestramcp.handwritten import OUTPOSTS_TAG
 
 
 def _client(handler, api_key="test-key"):
@@ -90,3 +92,70 @@ async def test_json_403_keeps_the_api_message_and_hint():
     assert exc_info.value.status_code == 403
     assert exc_info.value.message == "Forbidden"
     assert "Metadata API" in str(exc_info.value)
+
+
+# --- hiding the outpost tools ---
+
+# The real check, kept before conftest's autouse fixture replaces it for every other test
+_REAL_HAS_OUTPOSTS = HideOutpostToolsWithoutOutposts._has_outposts
+RELAY = "https://app.getorchestra.io/api/relay/requester/v1"
+
+
+def _outpost_server(handler, monkeypatch) -> FastMCP:
+    monkeypatch.setattr(HideOutpostToolsWithoutOutposts, "_has_outposts", _REAL_HAS_OUTPOSTS)
+    server = FastMCP("test")
+
+    @server.tool(tags={OUTPOSTS_TAG})
+    def list_outposts() -> str:
+        return ""
+
+    @server.tool
+    def whats_broken() -> str:
+        return ""
+
+    server.add_middleware(HideOutpostToolsWithoutOutposts(_client(handler), RELAY))
+    return server
+
+
+async def _listed(server: FastMCP) -> set[str]:
+    async with Client(server) as client:
+        return {tool.name for tool in await client.list_tools()}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(httpx.Response(200, json={"worker_url": "w", "outposts": []}), id="none"),
+        pytest.param(httpx.Response(404, json={"detail": "Not Found"}), id="not on allowlist"),
+    ],
+)
+async def test_outpost_tools_hidden_from_a_caller_without_outposts(monkeypatch, response):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return response
+
+    assert await _listed(_outpost_server(handler, monkeypatch)) == {"whats_broken"}
+    assert [str(request.url) for request in requests] == [f"{RELAY}/outposts"]
+    assert requests[0].headers["Authorization"] == "Bearer test-key"
+
+
+def _unreachable(request):
+    raise httpx.ConnectError("unreachable")
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        pytest.param(
+            lambda request: httpx.Response(200, json={"outposts": [{"alias": "prod"}]}),
+            id="some outposts",
+        ),
+        pytest.param(_unreachable, id="unreachable"),
+        pytest.param(lambda request: httpx.Response(200, json={}), id="no list"),
+        pytest.param(lambda request: httpx.Response(500, json={"detail": "boom"}), id="error"),
+    ],
+)
+async def test_outpost_tools_shown_to_a_caller_with_outposts_or_when_unsure(monkeypatch, handler):
+    assert await _listed(_outpost_server(handler, monkeypatch)) == {"list_outposts", "whats_broken"}

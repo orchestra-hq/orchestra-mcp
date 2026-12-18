@@ -1,7 +1,9 @@
+import asyncio
 import base64
 import statistics
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
@@ -199,6 +201,7 @@ def register_handwritten(
     """
     _register_triage(server, client, ui_base_url)
     _register_workspace_git_connection(server, client, ui_base_url)
+    _register_outposts(server, client, ui_base_url)
 
     @server.tool(
         annotations=ToolAnnotations(title="Get Pipeline Run Lineage URL", readOnlyHint=True)
@@ -687,3 +690,144 @@ def _register_workspace_git_connection(
                 }
             ),
         }
+
+
+# Marks the outpost tools, which HideOutpostToolsWithoutOutposts leaves out for a caller with none
+OUTPOSTS_TAG = "outposts"
+
+
+def relay_base_url(ui_base_url: str) -> str:
+    """relay_srv's people's routes, which serve user API keys and OAuth tokens."""
+    return f"{ui_base_url}/api/relay/requester/v1"
+
+
+# How long relay_srv holds a run open for its result. The relay allows up to 60s, but the
+# request must finish within the client's 30s timeout; a longer action comes back unfinished.
+OUTPOST_ACTION_WAIT_SECONDS = 25
+
+
+def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: str) -> None:
+    """Outposts through relay_srv's people's routes, which decide what the credential may see
+    and run. This server keeps no outpost state and checks no permissions of its own."""
+    relay = relay_base_url(ui_base_url)
+
+    async def _call(method: str, path: str, account_id: UUID | None, **kwargs) -> Any:
+        try:
+            response = await client.request(
+                method, f"{relay}{path}", headers=_account_headers(account_id), **kwargs
+            )
+        except OrchestraAPIError as exc:
+            # The relay's own refusal (no RUN, outpost offline or unknown). The 401 hint is about
+            # the caller's credential and applies; the 403 one is about the engine API and doesn't.
+            if exc.status_code == 401:
+                raise ToolError(str(exc)) from exc
+            raise ToolError(f"{exc.status_code}: {exc.message}") from exc
+        return response.json()
+
+    async def _outpost(outpost_alias: str, account_id: UUID | None) -> dict:
+        return await _call("GET", f"/outposts/{quote(outpost_alias, safe='')}", account_id)
+
+    @server.tool(
+        tags={OUTPOSTS_TAG},
+        description=(
+            "The outposts the caller may use: customer-hosted runners that execute actions, such "
+            "as shell commands or HTTP requests, inside the customer's own network. Each has an "
+            "alias to pass to run_outpost_action, online_workers (0 means offline), and the "
+            "action_types it can run: std.* standard types, mcp.<server>.<tool> for the tools of "
+            "its attached MCP servers, and the customer's own. get_outpost_action_type gives a "
+            "type's input schema."
+        ),
+        annotations=ToolAnnotations(title="List Outposts", readOnlyHint=True),
+    )
+    async def list_outposts(account_id: AccountId = None) -> dict:
+        listed = (await _call("GET", "/outposts", account_id)).get("outposts", [])
+        # The relay's list has no action types, so each outpost is looked up, all at once
+        details = await asyncio.gather(
+            *(_outpost(outpost["alias"], account_id) for outpost in listed),
+            return_exceptions=True,
+        )
+        # The worker URL is for configuring a worker, not for the agent
+        return {
+            "outposts": [
+                _with_action_types(outpost, detail)
+                for outpost, detail in zip(listed, details, strict=True)
+            ]
+        }
+
+    @server.tool(
+        tags={OUTPOSTS_TAG},
+        description=(
+            "Run one action on an outpost and return it with its result. action_type names an "
+            "action the outpost offers (see list_outposts), such as std.command.run; input must "
+            "match its input schema (see get_outpost_action_type). An offline outpost refuses the "
+            "action rather than queueing it. A long action can come back with status queued or "
+            "running and no result: fetch it with get_outpost_action by its id rather than "
+            "running it again."
+        ),
+        annotations=ToolAnnotations(
+            title="Run Outpost Action", readOnlyHint=False, destructiveHint=True, openWorldHint=True
+        ),
+    )
+    async def run_outpost_action(
+        outpost_alias: str,
+        action_type: str,
+        input: dict[str, Any],
+        account_id: AccountId = None,
+    ) -> dict:
+        return await _call(
+            "POST",
+            f"/outposts/{quote(outpost_alias, safe='')}/actions",
+            account_id,
+            json={"type": action_type, "input": input},
+            params={"wait": OUTPOST_ACTION_WAIT_SECONDS},
+        )
+
+    @server.tool(
+        tags={OUTPOSTS_TAG},
+        description=(
+            "An action run on an outpost, by the id run_outpost_action returned: its status, and "
+            "its result once finished. Waits a while for an unfinished action to finish."
+        ),
+        annotations=ToolAnnotations(title="Get Outpost Action", readOnlyHint=True),
+    )
+    async def get_outpost_action(
+        outpost_alias: str, action_id: str, account_id: AccountId = None
+    ) -> dict:
+        return await _call(
+            "GET",
+            f"/outposts/{quote(outpost_alias, safe='')}/actions/{quote(action_id, safe='')}",
+            account_id,
+            params={"wait": OUTPOST_ACTION_WAIT_SECONDS},
+        )
+
+    @server.tool(
+        tags={OUTPOSTS_TAG},
+        description=(
+            "One action type an outpost offers, such as std.command.run or "
+            "mcp.<server>.<tool>: its description, the input schema run_outpost_action's input "
+            "must match, its output schema, and the secrets it takes."
+        ),
+        annotations=ToolAnnotations(title="Get Outpost Action Type", readOnlyHint=True),
+    )
+    async def get_outpost_action_type(
+        outpost_alias: str, action_type: str, account_id: AccountId = None
+    ) -> dict:
+        outpost = await _outpost(outpost_alias, account_id)
+        for entry in outpost.get("action_types") or []:
+            if entry.get("name") == action_type:
+                return entry
+        raise ToolError(
+            f"Outpost {outpost_alias} offers no action type {action_type}; "
+            "list_outposts lists the ones it does."
+        )
+
+
+def _with_action_types(outpost: dict, detail: dict | BaseException) -> dict:
+    """The listed outpost with its action types' names. An outpost whose lookup failed is still
+    listed, saying why, so one bad outpost doesn't break the list."""
+    if isinstance(detail, BaseException):
+        return {**outpost, "action_types_error": str(detail)}
+    return {
+        **outpost,
+        "action_types": [entry["name"] for entry in detail.get("action_types") or []],
+    }

@@ -50,6 +50,7 @@ CATEGORY_ORDER = (
     "Agents",
     "Agent Sessions",
     "Skills",
+    "Outposts",
 )
 
 # Hand-written tools with no single backing endpoint (see orchestramcp/handwritten.py),
@@ -79,6 +80,26 @@ HANDWRITTEN_ROWS = (
         "get_pipeline_run_lineage_url",
         "Build the URL of a pipeline run's lineage graph in the Orchestra UI (derived from `ORCHESTRA_ENV`).",
         "Pipeline Runs",
+    ),
+    (
+        "list_outposts",
+        "The outposts the caller may use, with each one's alias, whether a worker is online and the action types it can run, attached MCP servers' tools included (looked up per outpost; `GET /api/relay/requester/v1/outposts`).",
+        "Outposts",
+    ),
+    (
+        "run_outpost_action",
+        "Run one action, such as `std.command.run`, on an outpost and return its result, or a queued/running status with no result if it outlasts the 25s relay wait (then use `get_outpost_action`); relay_srv decides whether the caller may (`POST /api/relay/requester/v1/outposts/{alias}/actions`).",
+        "Outposts",
+    ),
+    (
+        "get_outpost_action_type",
+        "One action type an outpost offers, with the input schema `run_outpost_action` must match (from `GET /api/relay/requester/v1/outposts/{alias}`).",
+        "Outposts",
+    ),
+    (
+        "get_outpost_action",
+        "An action run on an outpost, with its result once finished (`GET /api/relay/requester/v1/outposts/{alias}/actions/{id}`).",
+        "Outposts",
     ),
 )
 

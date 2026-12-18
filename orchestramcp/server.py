@@ -3,7 +3,12 @@ from functools import lru_cache
 
 from fastmcp import FastMCP
 
-from orchestramcp.client import HideOAuthOnlyTools, build_http_client
+from orchestramcp.client import (
+    HideOAuthOnlyTools,
+    HideOutpostToolsWithoutOutposts,
+    build_http_client,
+)
+from orchestramcp.handwritten import relay_base_url
 from orchestramcp.openapi_server import ApiSource, build_server
 from orchestramcp.spec import load_spec
 
@@ -66,6 +71,9 @@ def get_mcp() -> FastMCP:
         ui_base_url=_ui_base_url(),
     )
     server.add_middleware(HideOAuthOnlyTools())
+    server.add_middleware(
+        HideOutpostToolsWithoutOutposts(get_client(_base_url()), relay_base_url(_ui_base_url()))
+    )
     return server
 
 
