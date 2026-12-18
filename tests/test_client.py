@@ -153,6 +153,7 @@ def _unreachable(request):
             id="some outposts",
         ),
         pytest.param(_unreachable, id="unreachable"),
+        pytest.param(lambda request: httpx.Response(200, json={}), id="no list"),
         pytest.param(lambda request: httpx.Response(500, json={"detail": "boom"}), id="error"),
     ],
 )

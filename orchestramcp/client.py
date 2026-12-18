@@ -60,6 +60,9 @@ class HideOAuthOnlyTools(Middleware):
         return [tool for tool in tools if OAUTH_ONLY_TAG not in tool.tags]
 
 
+OUTPOSTS_CHECK_TIMEOUT = 5.0
+
+
 class HideOutpostToolsWithoutOutposts(Middleware):
     """Leave the outpost tools out of the list given to a caller with no outposts to use.
 
@@ -75,15 +78,18 @@ class HideOutpostToolsWithoutOutposts(Middleware):
 
     async def _has_outposts(self) -> bool:
         try:
-            response = await self._client.get(self._outposts_url)
+            # Short, so a slow relay holds up the whole tool list only briefly
+            response = await self._client.get(self._outposts_url, timeout=OUTPOSTS_CHECK_TIMEOUT)
         except OrchestraAPIError as exc:
             return exc.status_code != 404
         except Exception:
             return True
         try:
-            return bool(response.json().get("outposts"))
+            outposts = response.json().get("outposts")
         except Exception:
             return True
+        # An answer without the list is no answer
+        return outposts is None or bool(outposts)
 
     async def on_list_tools(
         self,
