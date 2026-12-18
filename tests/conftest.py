@@ -82,7 +82,6 @@ EXPECTED_TOOLS = {
     "get_workspace_git_connection",
     "list_outposts",
     "get_outpost_action",
-    "get_outpost",
     "get_outpost_action_type",
     "run_outpost_action",
     "reorder_monitors",

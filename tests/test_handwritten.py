@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -775,7 +776,6 @@ ACCOUNT_TOOL_CALLS = {
     "list_outposts": {},
     "run_outpost_action": {"outpost_alias": "prod", "action_type": "std.command.run", "input": {}},
     "get_outpost_action": {"outpost_alias": "prod", "action_id": "act_1"},
-    "get_outpost": {"outpost_alias": "prod"},
     "get_outpost_action_type": {"outpost_alias": "prod", "action_type": "std.command.run"},
 }
 
@@ -865,20 +865,100 @@ async def test_git_connection_keeps_connected_when_unlinked():
 
 RELAY_PATH = "/api/relay/requester/v1"
 
+COMMAND_RUN = {
+    "name": "std.command.run",
+    "version": 1,
+    "title": "Run a command",
+    "description": "Runs a shell command.",
+    "workbench": "none",
+    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+    "output_schema": None,
+    "secrets": None,
+    "env_secrets": False,
+}
+OUTPOST_DETAIL = {
+    "alias": "prod",
+    "display_name": "Prod",
+    "description": None,
+    "kind": "server",
+    "worker_url": "wss://relay",
+    "online_workers": [{"worker_id": "w1"}, {"worker_id": "w2"}],
+    "manifest_hash": "abc",
+    "action_types": [COMMAND_RUN],
+    "workbench_templates": [],
+    "default_template": None,
+}
 
-async def test_list_outposts_returns_the_relays_outposts_without_the_worker_url():
-    outpost = {"alias": "prod", "display_name": "Prod", "online_workers": 1}
+
+async def test_list_outposts_lists_each_outposts_action_types_without_the_worker_url():
+    prod = {"alias": "prod", "display_name": "Prod", "online_workers": 1}
     server, requests = _triage_server(
-        {rf"^{RELAY_PATH}/outposts$": {"worker_url": "wss://relay", "outposts": [outpost]}},
+        {
+            rf"^{RELAY_PATH}/outposts$": {"worker_url": "wss://relay", "outposts": [prod]},
+            rf"^{RELAY_PATH}/outposts/prod$": OUTPOST_DETAIL,
+        },
         ui_base_url="https://dev.getorchestra.io",
     )
 
     async with Client(server) as client:
         result = await client.call_tool("list_outposts", {})
 
-    assert result.structured_content == {"outposts": [outpost]}
+    assert result.structured_content == {
+        "outposts": [{**prod, "action_types": ["std.command.run"]}]
+    }
     assert str(requests[0].url) == f"https://dev.getorchestra.io{RELAY_PATH}/outposts"
-    assert requests[0].headers["Authorization"] == "Bearer test-api-key"
+    assert all(r.headers["Authorization"] == "Bearer test-api-key" for r in requests)
+
+
+async def test_list_outposts_still_lists_an_outpost_whose_lookup_fails():
+    outposts = [{"alias": "prod"}, {"alias": "broken"}]
+    server, _ = _triage_server(
+        {
+            r"/outposts$": {"worker_url": "wss://relay", "outposts": outposts},
+            r"/outposts/prod$": OUTPOST_DETAIL,
+            r"/outposts/broken$": httpx.Response(500, json={"detail": "boom"}),
+        }
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("list_outposts", {})
+
+    assert result.structured_content == {
+        "outposts": [
+            {"alias": "prod", "action_types": ["std.command.run"]},
+            {"alias": "broken", "action_types_error": "500: boom"},
+        ]
+    }
+
+
+async def test_list_outposts_looks_the_outposts_up_at_the_same_time():
+    outposts = [{"alias": f"o{i}"} for i in range(3)]
+    in_flight = 0
+    most_in_flight = 0
+
+    async def detail(request):
+        nonlocal in_flight, most_in_flight
+        in_flight += 1
+        most_in_flight = max(most_in_flight, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return httpx.Response(200, json={"action_types": []})
+
+    async def handler(request):
+        if request.url.path.endswith("/outposts"):
+            return httpx.Response(200, json={"worker_url": "w", "outposts": outposts})
+        return await detail(request)
+
+    os.environ["ORCHESTRA_API_KEY"] = "test-api-key"
+    client = build_http_client("https://example.com/api/engine")
+    client._transport = httpx.MockTransport(handler)
+    server = FastMCP("test")
+    register_handwritten(server, client, "https://app.getorchestra.io")
+
+    async with Client(server) as mcp:
+        await mcp.call_tool("list_outposts", {})
+
+    assert most_in_flight == len(outposts)
 
 
 async def test_run_outpost_action_posts_the_action_and_returns_the_relays_answer():
@@ -956,54 +1036,6 @@ async def test_outpost_tools_keep_the_credential_hint_on_a_401():
     async with Client(server) as client:
         with pytest.raises(ToolError, match="401: Unauthorized — The Orchestra API key"):
             await client.call_tool("list_outposts", {})
-
-
-COMMAND_RUN = {
-    "name": "std.command.run",
-    "version": 1,
-    "title": "Run a command",
-    "description": "Runs a shell command.",
-    "workbench": "none",
-    "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
-    "output_schema": None,
-    "secrets": None,
-    "env_secrets": False,
-}
-OUTPOST_DETAIL = {
-    "alias": "prod",
-    "display_name": "Prod",
-    "description": None,
-    "kind": "server",
-    "worker_url": "wss://relay",
-    "online_workers": [{"worker_id": "w1"}, {"worker_id": "w2"}],
-    "manifest_hash": "abc",
-    "action_types": [COMMAND_RUN],
-    "workbench_templates": [],
-    "default_template": None,
-}
-
-
-async def test_get_outpost_summarises_its_action_types_without_schemas():
-    server, requests = _triage_server({rf"^{RELAY_PATH}/outposts/prod$": OUTPOST_DETAIL})
-
-    async with Client(server) as client:
-        result = await client.call_tool("get_outpost", {"outpost_alias": "prod"})
-
-    assert result.structured_content == {
-        "alias": "prod",
-        "display_name": "Prod",
-        "kind": "server",
-        "online_workers": 2,
-        "action_types": [
-            {
-                "name": "std.command.run",
-                "version": 1,
-                "title": "Run a command",
-                "description": "Runs a shell command.",
-                "workbench": "none",
-            }
-        ],
-    }
 
 
 async def test_get_outpost_action_type_returns_the_types_schemas():

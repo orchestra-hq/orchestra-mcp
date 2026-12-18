@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import statistics
 from datetime import UTC, datetime, timedelta
@@ -714,24 +715,39 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
             raise ToolError(f"{exc.status_code}: {exc.message}") from exc
         return response.json()
 
+    async def _outpost(outpost_alias: str, account_id: UUID | None) -> dict:
+        return await _call("GET", f"/outposts/{quote(outpost_alias, safe='')}", account_id)
+
     @server.tool(
         description=(
             "The outposts the caller may use: customer-hosted runners that execute actions, such "
             "as shell commands or HTTP requests, inside the customer's own network. Each has an "
-            "alias to pass to get_outpost and run_outpost_action, and online_workers says whether it can run "
-            "anything now (0 means offline)."
+            "alias to pass to run_outpost_action, online_workers (0 means offline), and the "
+            "action_types it can run: std.* standard types, mcp.<server>.<tool> for the tools of "
+            "its attached MCP servers, and the customer's own. get_outpost_action_type gives a "
+            "type's input schema."
         ),
         annotations=ToolAnnotations(title="List Outposts", readOnlyHint=True),
     )
     async def list_outposts(account_id: AccountId = None) -> dict:
-        listed = await _call("GET", "/outposts", account_id)
+        listed = (await _call("GET", "/outposts", account_id)).get("outposts", [])
+        # The relay's list has no action types, so each outpost is looked up, all at once
+        details = await asyncio.gather(
+            *(_outpost(outpost["alias"], account_id) for outpost in listed),
+            return_exceptions=True,
+        )
         # The worker URL is for configuring a worker, not for the agent
-        return {"outposts": listed.get("outposts", [])}
+        return {
+            "outposts": [
+                _with_action_types(outpost, detail)
+                for outpost, detail in zip(listed, details, strict=True)
+            ]
+        }
 
     @server.tool(
         description=(
             "Run one action on an outpost and return it with its result. action_type names an "
-            "action the outpost offers (see get_outpost), such as std.command.run; input must "
+            "action the outpost offers (see list_outposts), such as std.command.run; input must "
             "match its input schema (see get_outpost_action_type). An offline outpost refuses the action rather "
             f"than queueing it. The relay waits up to {OUTPOST_ACTION_WAIT_SECONDS}s: an action "
             "still running then comes back with status queued or running and no result: fetch it "
@@ -773,32 +789,6 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
             params={"wait": OUTPOST_ACTION_WAIT_SECONDS},
         )
 
-    async def _outpost(outpost_alias: str, account_id: UUID | None) -> dict:
-        return await _call("GET", f"/outposts/{quote(outpost_alias, safe='')}", account_id)
-
-    @server.tool(
-        description=(
-            "One outpost: how many workers are online and the action types it can run, each with its name, "
-            "version, title and description. Includes the tools of the outpost's attached MCP "
-            "servers, as action types named mcp.<server>.<tool>. For an action type's input "
-            "schema, call get_outpost_action_type."
-        ),
-        annotations=ToolAnnotations(title="Get Outpost", readOnlyHint=True),
-    )
-    async def get_outpost(outpost_alias: str, account_id: AccountId = None) -> dict:
-        outpost = await _outpost(outpost_alias, account_id)
-        return {
-            **_compact(
-                {key: outpost.get(key) for key in ("alias", "display_name", "description", "kind")}
-            ),
-            "online_workers": len(outpost.get("online_workers") or []),
-            # Schemas left out: an outpost's catalogue can be long, and one type's is a call away
-            "action_types": [
-                _compact({key: entry.get(key) for key in _ACTION_TYPE_SUMMARY})
-                for entry in outpost.get("action_types") or []
-            ],
-        }
-
     @server.tool(
         description=(
             "One action type an outpost offers, such as std.command.run or "
@@ -816,9 +806,16 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
                 return entry
         raise ToolError(
             f"Outpost {outpost_alias} offers no action type {action_type}; "
-            "get_outpost lists the ones it does."
+            "list_outposts lists the ones it does."
         )
 
 
-# What get_outpost lists of each action type; the schemas are get_outpost_action_type's
-_ACTION_TYPE_SUMMARY = ("name", "version", "title", "description", "workbench")
+def _with_action_types(outpost: dict, detail: dict | BaseException) -> dict:
+    """The listed outpost with its action types' names. An outpost whose lookup failed is still
+    listed, saying why, so one bad outpost doesn't break the list."""
+    if isinstance(detail, BaseException):
+        return {**outpost, "action_types_error": str(detail)}
+    return {
+        **outpost,
+        "action_types": [entry["name"] for entry in detail.get("action_types") or []],
+    }

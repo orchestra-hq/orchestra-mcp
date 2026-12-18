@@ -18,10 +18,10 @@ PLATFORM = str(Path(__file__).parent / "fixtures" / "openapi_platform.json")
 AGENTS = str(Path(__file__).parent / "fixtures" / "openapi_agents.json")
 
 # Ceilings on the surface every model call re-reads, set just above the current
-# live numbers (82 tools, ~109 KB) so routine upstream growth trips the test and
+# live numbers (81 tools, ~109 KB) so routine upstream growth trips the test and
 # gets looked at. Raising them is a decision, not a formality: check first whether
 # the growth is worth its tokens, and whether coarsening in spec.py would pay for it.
-MAX_TOOLS = 83
+MAX_TOOLS = 82
 MAX_SCHEMA_BYTES = 110_000
 # Code Mode renders every output schema into the prompt as the tools' return types,
 # so they are budgeted the same way (~45 KB at the time of writing).

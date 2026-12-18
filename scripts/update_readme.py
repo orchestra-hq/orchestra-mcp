@@ -83,17 +83,12 @@ HANDWRITTEN_ROWS = (
     ),
     (
         "list_outposts",
-        "The outposts the caller may use, with each one's alias and whether a worker is online (`GET /api/relay/requester/v1/outposts`).",
+        "The outposts the caller may use, with each one's alias, whether a worker is online and the action types it can run, attached MCP servers' tools included (looked up per outpost; `GET /api/relay/requester/v1/outposts`).",
         "Outposts",
     ),
     (
         "run_outpost_action",
         "Run one action, such as `std.command.run`, on an outpost and return its result, or a queued/running status with no result if it outlasts the 25s relay wait (then use `get_outpost_action`); relay_srv decides whether the caller may (`POST /api/relay/requester/v1/outposts/{alias}/actions`).",
-        "Outposts",
-    ),
-    (
-        "get_outpost",
-        "One outpost: how many workers are online and the action types it can run, attached MCP servers' tools included (`GET /api/relay/requester/v1/outposts/{alias}`).",
         "Outposts",
     ),
     (
