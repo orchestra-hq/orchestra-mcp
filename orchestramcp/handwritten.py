@@ -759,10 +759,10 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
         description=(
             "Run one action on an outpost and return it with its result. action_type names an "
             "action the outpost offers (see list_outposts), such as std.command.run; input must "
-            "match its input schema (see get_outpost_action_type). An offline outpost refuses the action rather "
-            f"than queueing it. The relay waits up to {OUTPOST_ACTION_WAIT_SECONDS}s: an action "
-            "still running then comes back with status queued or running and no result: fetch it "
-            "with get_outpost_action by its id rather than running it again."
+            "match its input schema (see get_outpost_action_type). An offline outpost refuses the "
+            "action rather than queueing it. A long action can come back with status queued or "
+            "running and no result: fetch it with get_outpost_action by its id rather than "
+            "running it again."
         ),
         annotations=ToolAnnotations(
             title="Run Outpost Action", readOnlyHint=False, destructiveHint=True, openWorldHint=True
@@ -786,8 +786,7 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
         tags={OUTPOSTS_TAG},
         description=(
             "An action run on an outpost, by the id run_outpost_action returned: its status, and "
-            "its result once finished. Waits up to "
-            f"{OUTPOST_ACTION_WAIT_SECONDS}s for an unfinished action to finish."
+            "its result once finished. Waits a while for an unfinished action to finish."
         ),
         annotations=ToolAnnotations(title="Get Outpost Action", readOnlyHint=True),
     )
