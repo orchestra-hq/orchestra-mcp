@@ -16,6 +16,7 @@ from orchestramcp.errors import (
     is_waf_block,
     parse_error_response,
 )
+from orchestramcp.handwritten import OUTPOSTS_TAG
 from orchestramcp.oauth import looks_like_jwt
 
 
@@ -57,6 +58,42 @@ class HideOAuthOnlyTools(Middleware):
         if looks_like_jwt(os.getenv("ORCHESTRA_API_KEY", "")):
             return tools
         return [tool for tool in tools if OAUTH_ONLY_TAG not in tool.tags]
+
+
+class HideOutpostToolsWithoutOutposts(Middleware):
+    """Leave the outpost tools out of the list given to a caller with no outposts to use.
+
+    One call to relay_srv's outpost list decides it: a 404 (the workspace doesn't use outposts)
+    or an empty list hides them. Any other failure shows them, since relay_srv still refuses
+    the calls the caller may not make. The server is stateless, so a caller given their first
+    outpost sees the tools when they next reconnect.
+    """
+
+    def __init__(self, client: httpx.AsyncClient, relay_base_url: str):
+        self._client = client
+        self._outposts_url = f"{relay_base_url}/outposts"
+
+    async def _has_outposts(self) -> bool:
+        try:
+            response = await self._client.get(self._outposts_url)
+        except OrchestraAPIError as exc:
+            return exc.status_code != 404
+        except Exception:
+            return True
+        try:
+            return bool(response.json().get("outposts"))
+        except Exception:
+            return True
+
+    async def on_list_tools(
+        self,
+        context: MiddlewareContext[mt.ListToolsRequest],
+        call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
+    ) -> Sequence[Tool]:
+        tools = await call_next(context)
+        if await self._has_outposts():
+            return tools
+        return [tool for tool in tools if OUTPOSTS_TAG not in tool.tags]
 
 
 async def _add_support_id(request: httpx.Request) -> None:

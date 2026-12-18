@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from orchestramcp.client import HideOutpostToolsWithoutOutposts
 from orchestramcp.server import get_client, get_mcp
 
 LIVE_SPEC = str(Path(__file__).parent / "fixtures" / "openapi_live.json")
@@ -107,6 +108,16 @@ MCP_HEADERS = {
     "Accept": "application/json",
     "Content-Type": "application/json",
 }
+
+
+@pytest.fixture(autouse=True)
+def caller_has_outposts(monkeypatch):
+    """Spare the server's tool list a call to relay_srv; test_client.py tests the real check."""
+
+    async def has_outposts(self):
+        return True
+
+    monkeypatch.setattr(HideOutpostToolsWithoutOutposts, "_has_outposts", has_outposts)
 
 
 @pytest.fixture(autouse=True)

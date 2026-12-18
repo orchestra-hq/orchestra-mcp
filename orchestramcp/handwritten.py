@@ -692,6 +692,15 @@ def _register_workspace_git_connection(
         }
 
 
+# Marks the outpost tools, which HideOutpostToolsWithoutOutposts leaves out for a caller with none
+OUTPOSTS_TAG = "outposts"
+
+
+def relay_base_url(ui_base_url: str) -> str:
+    """relay_srv's people's routes, which serve user API keys and OAuth tokens."""
+    return f"{ui_base_url}/api/relay/requester/v1"
+
+
 # How long relay_srv holds a run open for its result. The relay allows up to 60s, but the
 # request must finish within the client's 30s timeout; a longer action comes back unfinished.
 OUTPOST_ACTION_WAIT_SECONDS = 25
@@ -700,7 +709,7 @@ OUTPOST_ACTION_WAIT_SECONDS = 25
 def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: str) -> None:
     """Outposts through relay_srv's people's routes, which decide what the credential may see
     and run. This server keeps no outpost state and checks no permissions of its own."""
-    relay = f"{ui_base_url}/api/relay/requester/v1"
+    relay = relay_base_url(ui_base_url)
 
     async def _call(method: str, path: str, account_id: UUID | None, **kwargs) -> Any:
         try:
@@ -719,6 +728,7 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
         return await _call("GET", f"/outposts/{quote(outpost_alias, safe='')}", account_id)
 
     @server.tool(
+        tags={OUTPOSTS_TAG},
         description=(
             "The outposts the caller may use: customer-hosted runners that execute actions, such "
             "as shell commands or HTTP requests, inside the customer's own network. Each has an "
@@ -745,6 +755,7 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
         }
 
     @server.tool(
+        tags={OUTPOSTS_TAG},
         description=(
             "Run one action on an outpost and return it with its result. action_type names an "
             "action the outpost offers (see list_outposts), such as std.command.run; input must "
@@ -772,6 +783,7 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
         )
 
     @server.tool(
+        tags={OUTPOSTS_TAG},
         description=(
             "An action run on an outpost, by the id run_outpost_action returned: its status, and "
             "its result once finished. Waits up to "
@@ -790,6 +802,7 @@ def _register_outposts(server: FastMCP, client: httpx.AsyncClient, ui_base_url: 
         )
 
     @server.tool(
+        tags={OUTPOSTS_TAG},
         description=(
             "One action type an outpost offers, such as std.command.run or "
             "mcp.<server>.<tool>: its description, the input schema run_outpost_action's input "
