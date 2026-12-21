@@ -169,6 +169,23 @@ async def test_unknown_integration_is_refused_with_the_valid_names(monkeypatch):
     assert "'DBT_CORE' or 'SNOWFLAKE'" in result.content[0].text
 
 
+async def test_an_integration_without_asset_features_or_setup_urls_is_returned():
+    dbt_core = {
+        "id": "DBT_CORE",
+        "displayName": "dbt Core",
+        "authSchema": [{"name": "repository"}],
+        "status": "LIVE",
+        "priority": 1,
+        "top": True,
+    }
+    server = _server(engine_handler=lambda request: httpx.Response(200, json=dbt_core))
+
+    async with Client(server) as client:
+        result = await client.call_tool("get_integration", {"integration": "DBT_CORE"})
+
+    assert result.structured_content == dbt_core
+
+
 async def test_validate_pipeline_takes_a_pipeline_and_posts_it_raw():
     calls = []
 
