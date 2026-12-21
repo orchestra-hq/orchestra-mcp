@@ -4,7 +4,7 @@ description: >
   pinned commit so authors check what will ship. Needs a token with contents write to see drafts.
 outputs:
   held:
-    description: "'false' if there is no open draft release or it contains the pushed commit, otherwise 'true'."
+    description: "'false' if there is no open draft release or every open draft is pinned to a commit that contains the pushed commit, otherwise 'true'."
     value: ${{ steps.check.outputs.held }}
 runs:
   using: composite
