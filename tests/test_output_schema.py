@@ -94,6 +94,25 @@ def test_a_composed_response_has_the_fields_of_all_its_parts():
     validate({"name": "triage", "owner": {"id": "o1"}, "extra": 1}, schema)
 
 
+def test_a_field_that_may_be_null_is_not_required_because_the_api_leaves_it_out():
+    integration = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "setupDocsUrl": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "supportedAssetFeatures": {
+                "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]
+            },
+        },
+        "required": ["id", "setupDocsUrl", "supportedAssetFeatures"],
+    }
+
+    schema = typed_output_schema(integration)
+
+    assert schema["required"] == ["id"]
+    validate({"id": "DBT_CORE"}, schema)
+
+
 def test_a_wrapped_non_object_response_advertises_no_schema():
     wrapped = {
         "type": "object",

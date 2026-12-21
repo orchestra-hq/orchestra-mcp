@@ -28,9 +28,15 @@ def typed_output_schema(schema: dict | None) -> dict | None:
     properties, required = {}, []
     # A composed response's fields are those of all its parts.
     for part in [schema, *(_resolve(branch, defs) for branch in schema.get("allOf", []))]:
-        for name, prop in part.get("properties", {}).items():
+        part_properties = part.get("properties", {})
+        for name, prop in part_properties.items():
             properties[name] = _shape(prop, defs)
-        required += [name for name in part.get("required", []) if name not in required]
+        # The API leaves null fields out of its responses, so one that may be null may be absent.
+        required += [
+            name
+            for name in part.get("required", [])
+            if name not in required and not _nullable(part_properties.get(name), defs)
+        ]
     typed = {"type": "object", "properties": properties}
     if required:
         typed["required"] = required
@@ -44,6 +50,15 @@ def _resolve(schema, defs: dict) -> dict:
     if isinstance(ref, str) and ref.startswith("#/$defs/"):
         return _resolve(defs.get(ref.removeprefix("#/$defs/")), defs)
     return schema
+
+
+def _nullable(schema, defs: dict) -> bool:
+    schema = _resolve(schema, defs)
+    if schema.get("type") == "null" or (
+        isinstance(schema.get("type"), list) and "null" in schema["type"]
+    ):
+        return True
+    return any(_nullable(branch, defs) for key in _UNIONS for branch in schema.get(key, []))
 
 
 def _shape(schema, defs: dict) -> dict:
