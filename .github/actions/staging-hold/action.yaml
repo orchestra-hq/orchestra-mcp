@@ -17,7 +17,7 @@ runs:
       run: |
         list_drafts() {
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq '.[] | select(.draft) | "\(.created_at) \(.target_commitish) \(.name)"'
+            --jq '.[] | select(.draft) | "\(.target_commitish) \(.name)"'
         }
         # Holding staging is the safe answer when GitHub can't say, and development still deploys.
         if ! drafts=$(list_drafts) && ! { sleep 5; drafts=$(list_drafts); }; then
@@ -27,21 +27,21 @@ runs:
           echo "held=true" >> "$GITHUB_OUTPUT"
           exit 0
         fi
-        # Only the newest draft is the one that will ship.
-        read -r _ pinned name <<< "$(sort -r <<< "$drafts" | head -n 1)"
-        # A draft that targets a branch rather than a commit pins nothing, so it holds nothing.
-        if [[ ! "$pinned" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "held=false" >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        # A run can start after the draft it belongs to was cut. Staging still needs that commit.
-        position=$(gh api "repos/$GITHUB_REPOSITORY/compare/$pinned...$GITHUB_SHA" --jq .status) || position=unknown
-        echo "$GITHUB_SHA is $position relative to draft $name ($pinned)"
-        if [[ "$position" == identical || "$position" == behind ]]; then
-          echo "held=false" >> "$GITHUB_OUTPUT"
-        else
-          message="Staging is held on draft release $name ($pinned). It catches up when the release is published."
-          echo "::warning::$message"
-          echo "$message" >> "$GITHUB_STEP_SUMMARY"
-          echo "held=true" >> "$GITHUB_OUTPUT"
-        fi
+        held=false
+        while read -r pinned name; do
+          [[ -n "$pinned" ]] || continue
+          # A run can start after the draft it belongs to was cut. Staging still needs that commit.
+          # A draft that targets a branch pins nothing, so it holds every push.
+          position=unknown
+          if [[ "$pinned" =~ ^[0-9a-f]{40}$ ]]; then
+            position=$(gh api "repos/$GITHUB_REPOSITORY/compare/$pinned...$GITHUB_SHA" --jq .status) || position=unknown
+          fi
+          echo "$GITHUB_SHA is $position relative to draft $name ($pinned)"
+          if [[ "$position" != identical && "$position" != behind ]]; then
+            held=true
+            message="Staging is held on draft release $name ($pinned). It catches up when the release is published."
+            echo "::warning::$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          fi
+        done <<< "$drafts"
+        echo "held=$held" >> "$GITHUB_OUTPUT"
