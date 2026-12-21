@@ -32,15 +32,28 @@ jobs:
   setup:
     name: Resolve deployment targets
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: write # Listing draft releases needs write access.
     outputs:
       environments: ${{ steps.targets.outputs.environments }}
     steps:
+      - name: Checkout
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/checkout@v6
+      - name: Check staging hold
+        id: hold
+        if: ${{ github.event_name == 'push' }}
+        uses: ./.github/actions/staging-hold
       - id: targets
+        env:
+          STAGING_HELD: ${{ steps.hold.outputs.held }}
         run: |
           if [[ "${{ github.event_name }}" == "release" ]]; then
             echo 'environments=["production"]' >> "$GITHUB_OUTPUT"
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo 'environments=["${{ github.event.inputs.environment }}"]' >> "$GITHUB_OUTPUT"
+          elif [[ "$STAGING_HELD" == "true" ]]; then
+            echo 'environments=["development"]' >> "$GITHUB_OUTPUT"
           else
             echo 'environments=["development","staging"]' >> "$GITHUB_OUTPUT"
           fi

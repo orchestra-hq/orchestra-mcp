@@ -1,0 +1,20 @@
+name: Deploy Staging Catch Up
+run-name: 🚀 Deploy the head of main to staging
+# Pushes skip staging while a draft release is open, so this deploys what they skipped.
+# The draft release pipeline in internal-ai-toolkit starts this workflow by filename.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  actions: write
+jobs:
+  start_deploy:
+    name: Start deploy_lambda.yml
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - name: Start the staging deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run deploy_lambda.yml --ref main -f environment=staging
